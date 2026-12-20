@@ -189,6 +189,106 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(len(list(self.library.rglob("*.mp3"))), 1)
         self.assertEqual(len(list(self.library.rglob("*.json"))), 1)
 
+    def _flac_sample(self):
+        from mutagen.flac import FLAC, Picture
+
+        path = self.src.with_suffix(".flac")
+        audio._run("ffmpeg", "-nostdin", "-n", "-i", str(self.src), "-c:a", "flac", str(path))
+        source = FLAC(path)
+        image = Picture()
+        image.type, image.mime, image.data = 3, "image/jpeg", self.cover.getvalue()
+        source.add_picture(image)
+        source["title"] = "原标签"
+        source.save()
+        return path
+
+    def test_windows_decoder_message(self):
+        stderr = ("[flac @ 0000027de6785900] invalid frame header\n"
+                  "[aist#0:0/flac @ 0000027de4bd9c80] [dec:flac @ 0000027de6785900] "
+                  "Error processing packet in decoder: Invalid data found when processing input\n" +
+                  "Terminating thread with return code -1094995529\n" * 20)
+        error = audio._ToolFailure("ffmpeg", 3199971767, stderr)
+        self.assertTrue(error.flac_decode)
+        self.assertIn("invalid frame header", str(error))
+        self.assertIn("-1094995529", str(error))
+        self.assertNotIn("0000027de6785900", str(error))
+        output_error = audio._ToolFailure("ffmpeg", 1, "Error writing audio: No space left on device")
+        self.assertFalse(output_error.flac_decode)
+        with (patch.object(audio, "transcode", side_effect=output_error),
+              patch.object(audio, "_recover_flac") as retry):
+            plan = audio.ArchiveCopy(self.src, audio.AudioInfo("flac", 1, 0, 44100, 2, None), 320)
+            with self.assertRaisesRegex(audio.AudioError, "No space"):
+                with plan.stage(self.root / "test.mp3"):
+                    self.fail("写入失败时不应产生归档文件")
+            retry.assert_not_called()
+
+    @unittest.skipUnless(audio.tools_ready() or os.getenv("CHECK_WINDOWS_EXE"), "需要 FFmpeg")
+    def test_verified_flac_retry_keeps_tags_cover_and_source(self):
+        path = self._flac_sample()
+        self.cfg["organize"].update(compress_audio=True, write_audio_tags=False)
+        original = path.read_bytes()
+        with patch.object(audio, "_recover_flac", side_effect=AssertionError):
+            self.assertEqual(self.batch(selected_files=[path])["ok"], 1, self.messages)
+        self.cfg["organize"]["conflict_policy"] = "overwrite"
+        for trailer in (b"TAG" + bytes(125), bytes(3000)):
+            path.write_bytes(original + trailer)
+            result = self.batch(selected_files=[path])
+            self.assertEqual(result["transcoded"], 1, self.messages)
+            self.assertTrue(any("MD5 一致" in msg for msg in self.messages), self.messages)
+            self.assertEqual(path.read_bytes(), original + trailer)
+            out = next(self.library.rglob("*.mp3"))
+            self.assertEqual(audio.probe(out).bitrate, 320000)
+            self.assertEqual(str(ID3(out)["TIT2"]), "原标签")
+            self.assertEqual(ID3(out).getall("APIC")[0].data, self.cover.getvalue())
+            self.assertFalse(list(self.library.rglob(".music-*")))
+            self.messages.clear()
+
+    @unittest.skipUnless(audio.tools_ready() or os.getenv("CHECK_WINDOWS_EXE"), "需要 FFmpeg")
+    def test_flac_retry_requires_sample_count_and_matching_md5(self):
+        from mutagen.flac import FLAC
+
+        path = self._flac_sample()
+        self.cfg["organize"].update(compress_audio=True, conflict_policy="overwrite")
+        previous = self.library / "甲" / "甲、乙 - 晴天" / "甲、乙 - 晴天.mp3"
+        previous.parent.mkdir(parents=True)
+        previous.write_bytes(b"keep")
+        original = path.read_bytes()
+        for problem, hint in [("md5", "MD5 与原文件记录不符"), ("missing", "缺少采样总数或音频 MD5"),
+                              ("truncated", "采样数不符")]:
+            with self.subTest(problem=problem):
+                self.messages.clear()
+                if problem == "truncated":
+                    path.write_bytes(path.read_bytes()[:-32])
+                else:
+                    source = FLAC(path)
+                    source.info.md5_signature = 1 if problem == "md5" else 0
+                    source.save()
+                    path.write_bytes(path.read_bytes() + b"TAG" + bytes(125))
+                before = path.read_bytes()
+                result = self.batch(selected_files=[path])
+                self.assertEqual(result["compression_errors"], 1, self.messages)
+                self.assertIn(hint, " ".join(self.messages))
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(previous.read_bytes(), b"keep")
+                self.assertEqual(list(previous.parent.iterdir()), [previous])
+                path.write_bytes(original)
+        with closing(sqlite3.connect(self.root / "library.db")) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM songs").fetchone()[0], 0)
+
+    @unittest.skipUnless(audio.tools_ready() or os.getenv("CHECK_WINDOWS_EXE"), "需要 FFmpeg")
+    def test_flac_retry_checks_whole_album_before_trimming(self):
+        from mutagen.flac import FLAC
+
+        path = self._flac_sample()
+        path.write_bytes(path.read_bytes() + b"TAG" + bytes(125))
+        sheet = path.with_suffix(".cue")
+        sheet.write_text(f'FILE "{path.name}" WAVE\nTRACK 01 AUDIO\nTITLE "尾声"\nINDEX 01 00:00:25\n',
+                         encoding="utf-8")
+        originals = [p.read_bytes() for p in (path, sheet)]
+        self.assertEqual(self.batch(selected_files=[sheet])["cue_tracks"], 1, self.messages)
+        self.assertEqual(FLAC(next(self.library.rglob("*.flac"))).info.total_samples, 29400)
+        self.assertEqual([p.read_bytes() for p in (path, sheet)], originals)
+
     @unittest.skipUnless(os.getenv("CHECK_WINDOWS_EXE"), "需要 Windows EXE")
     def test_bundled_tools_without_path(self):
         from PyInstaller.archive.readers import CArchiveReader

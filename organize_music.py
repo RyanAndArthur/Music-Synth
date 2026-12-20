@@ -1399,6 +1399,9 @@ def run_organize_batch(
         if on_log is not None:
             on_log(level, msg)
 
+    def audio_notice(message: str) -> None:
+        emit("info", f"  {message}")
+
     paths_cfg = cfg.get("paths", {})
     naming_cfg = cfg.get("naming", {})
     org_cfg = cfg.get("organize", {})
@@ -1586,9 +1589,9 @@ def run_organize_batch(
 
                 unified_name = format_unified_name(naming_pattern, meta)
                 if track:
-                    plan = ArchiveCopy(src_file, track.info, bitrate if compress else 0, track)
+                    plan = ArchiveCopy(src_file, track.info, bitrate if compress else 0, track, audio_notice)
                 else:
-                    plan = ArchiveCopy(src_file, probe(src_file), bitrate) if compress else None
+                    plan = ArchiveCopy(src_file, probe(src_file), bitrate, on_notice=audio_notice) if compress else None
                 suffix = plan.suffix if plan else src_file.suffix.lower()
                 root = src_file.parent if save_to_source_dir else library_dir
                 if track and save_to_source_dir:

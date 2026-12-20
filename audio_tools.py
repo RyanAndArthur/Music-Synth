@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -23,6 +24,24 @@ DEFAULT_BITRATE = 320
 
 class AudioError(RuntimeError):
     """无法安全生成归档副本。"""
+
+
+class _ToolFailure(AudioError):
+    """保留最早的错误，避免只显示线程退出信息或截断半行。"""
+
+    def __init__(self, name: str, code: int, stderr: str):
+        if code >= 2**31:
+            code -= 2**32  # Windows 以无符号 DWORD 返回 FFmpeg 的负错误码
+        lines = [re.sub(r" @ (?:0x)?[\da-fA-F]+\]", "]", s.strip())
+                 for s in stderr.splitlines() if s.strip()]
+        self.flac_decode = name == "ffmpeg" and any(
+            re.search(r"\[(?:dec:)?flac\].*(?:decoding error|error processing packet in decoder|"
+                      r"decode_frame\(\) failed|invalid frame header)", line, re.I)
+            for line in lines
+        )
+        useful = [s for s in dict.fromkeys(lines) if "Terminating thread" not in s and "Task finished" not in s]
+        details = " · ".join(useful or lines)[:400]
+        super().__init__(f"{name} 返回 {code}：{details or '未提供错误详情'}")
 
 
 def tool_path(name: str) -> Path | None:
@@ -54,7 +73,7 @@ def _run(name: str, *args: str, timeout: int = 60) -> str:
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise AudioError(f"{name} 执行失败：{exc}") from exc
     if result.returncode:
-        raise AudioError(f"{name} 返回 {result.returncode}：{result.stderr.strip()[-400:]}")
+        raise _ToolFailure(name, result.returncode, result.stderr)
     return result.stdout
 
 
@@ -148,6 +167,35 @@ def transcode(src: Path, dest: Path, info: AudioInfo, target: int, track: CueTra
     )
 
 
+def _recover_flac(source: Path, dest: Path, info: AudioInfo) -> AudioInfo:
+    """仅当完整 PCM 与原盘 STREAMINFO 一致时，使用重新编码的临时 FLAC。"""
+    from mutagen.flac import FLAC
+
+    original = FLAC(source).info
+    if not original.total_samples or not original.md5_signature:
+        raise AudioError("原文件缺少采样总数或音频 MD5，无法确认音频完整性")
+
+    # 尾部的非音频数据可能触发解码错误。仅此步骤允许解码器继续读取，
+    # 从头解码整张原盘，不做裁切、重采样或声道转换。退出码和时长不足以判断是否缺帧。
+    cover = [] if info.cover_index is None else ["-map", f"0:{info.cover_index}", "-c:v", "copy"]
+    _run("ffmpeg", "-nostdin", "-n", "-protocol_whitelist", "file", "-i", str(source.resolve()),
+         "-map", "0:a:0", *cover, "-map_metadata", "0", "-c:a", "flac", "-f", "flac", str(dest.resolve()),
+         timeout=max(120, int(info.duration)))
+    rebuilt = FLAC(dest).info
+    if rebuilt.total_samples != original.total_samples:
+        raise AudioError(f"采样数不符（预期 {original.total_samples}，读取 {rebuilt.total_samples}），"
+                         "音频可能缺帧或被截断")
+    if (rebuilt.channels != original.channels or rebuilt.sample_rate != original.sample_rate
+            or rebuilt.bits_per_sample != original.bits_per_sample):
+        raise AudioError("声道、采样率或位深与原文件不一致")
+    if rebuilt.md5_signature != original.md5_signature:
+        raise AudioError("音频 MD5 与原文件记录不符，无法确认音频完整性")
+    recovered = probe(dest)
+    if info.cover_index is not None and recovered.cover_index is None:
+        raise AudioError("临时文件未保留原封面")
+    return recovered
+
+
 def verify_mp3(path: Path, source: AudioInfo, target: int) -> None:
     output = probe(path)
     if output.codec != "mp3" or output.bitrate != target * 1000:
@@ -168,6 +216,7 @@ class ArchiveCopy:
     info: AudioInfo
     target: int
     track: CueTrack | None = None
+    on_notice: Callable[[str], None] | None = None
 
     @property
     def encode(self) -> bool:
@@ -185,7 +234,24 @@ class ArchiveCopy:
         with TemporaryDirectory(prefix=".music-", dir=destination.parent) as tmp:
             candidate = Path(tmp) / (".track" + self.suffix)
             if self.track or self.encode:
-                transcode(self.source, candidate, self.info, self.target, self.track)
+                try:
+                    transcode(self.source, candidate, self.info, self.target, self.track)
+                except _ToolFailure as exc:
+                    if self.info.codec != "flac" or not exc.flac_decode:
+                        raise
+                    from mutagen import MutagenError
+                    if self.on_notice:
+                        self.on_notice("FLAC 解码异常，正在核对原始音频的采样数和 MD5…")
+                    clean = Path(tmp) / "checked.flac"
+                    try:
+                        recovered = _recover_flac(self.source, clean, self.info)
+                    except (AudioError, MutagenError, OSError) as reason:
+                        raise AudioError(f"FLAC 完整性验证失败：{reason}。请检查音源。首次错误：{exc}") from reason
+                    # 首次失败可能留下部分输出。新路径仍要求严格解码，并执行原有的成品校验。
+                    candidate = Path(tmp) / ("retry" + self.suffix)
+                    if self.on_notice:
+                        self.on_notice("FLAC 采样数和音频 MD5 一致，使用已校验的临时副本重试")
+                    transcode(clean, candidate, recovered, self.target, self.track)
             else:
                 shutil.copyfile(self.source, candidate)
             yield candidate
