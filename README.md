@@ -41,7 +41,7 @@ python search_music.py
 版本号统一维护在 [version.py](version.py) 中的 `__version__`：
 
 ```bash
-# 按 version.py 当前版本号打包 -> 输出 dist/MusicLibrary_v1.0.0.exe
+# 按 version.py 当前版本号打包 -> 输出 dist/MusicLibrary_v1.1.0.exe
 build_exe.bat
 
 # 或命令行指定新版本号（自动更新 version.py 并打包）
@@ -50,11 +50,35 @@ python build.py --version 1.1.0
 
 ---
 
+### Windows 图标与可选代码签名
+
+请在 Windows 上打包。程序默认采用黑金配色，保留浅色模式和已有的外观设置。资源管理器、任务栏和程序窗口共用 [MusicLibrary.ico](assets/MusicLibrary.ico)。替换图标后请重新打包。
+
+默认构建不签名，不需要证书。若希望 Windows 显示已验证的发布者，需要用目标电脑信任的代码签名证书签署最终的 EXE。显示的身份来自证书，SmartScreen 仍可能根据文件信誉发出提醒。
+
+1. 安装 Windows SDK，确保开发者命令提示符中能运行 `signtool.exe`。将带私钥或已连接硬件令牌的代码签名证书配置在当前用户的「个人」证书库。请勿把私钥、PFX 或口令提交到仓库。
+2. 在 PowerShell 中列出可用证书，核对签名人、有效期和指纹。
+
+```powershell
+Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Format-List Subject, Thumbprint, NotAfter
+```
+
+3. 用所选证书的 40 位指纹替换下方占位符，再构建和查看签名。
+
+```powershell
+python build.py --sign "<证书指纹>"
+Get-AuthenticodeSignature .\dist\MusicLibrary_v1.1.0.exe | Format-List Status, SignerCertificate
+```
+
+构建脚本使用 SHA-256 签名并请求 RFC 3161 时间戳，默认使用 DigiCert，支持 `--timestamp-url`。指定 `--sign` 后，签名或验证失败会返回非零退出码并保留 `dist` 中的旧文件。请先确认本次构建成功，再分发相应版本。
+
 ## 项目结构
 
 ```text
 music-library-tool/
 ├── gui_app.py          # CustomTkinter Windows 桌面图形界面
+├── ui_theme.py         # 黑金主题与窗口图标
+├── assets/MusicLibrary.ico  # 多尺寸 Windows 图标
 ├── organize_music.py   # 多源联网检索、递归扫描、标签写入与统一命名引擎
 ├── search_music.py     # 命令行交互式曲库检索工具
 ├── db.py               # SQLite 索引读写与重建模块

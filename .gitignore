@@ -31,3 +31,7 @@ unmatched/
 Thumbs.db
 .vscode/
 .idea/
+
+# Signing credentials
+*.pfx
+*.p12

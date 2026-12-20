@@ -8,6 +8,7 @@ if exist "%~dp0.venv\Scripts\python.exe" (
 ) else (
     python "%~dp0build.py" %*
 )
+set "RESULT=%ERRORLEVEL%"
 echo.
 pause
-endlocal
+endlocal & exit /b %RESULT%

@@ -6,18 +6,22 @@
 用法：
   python build.py                    # 按 version.py 中的当前版本号打包
   python build.py --version 1.1.0    # 自动更新 version.py 为 1.1.0 并打包
+  python build.py --sign <证书指纹>   # 使用 Windows 证书库签名并验证
 """
 
 from __future__ import annotations
 
 import argparse
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parent
 VERSION_FILE = ROOT / "version.py"
+ICON = ROOT / "assets" / "MusicLibrary.ico"
 
 
 def read_version() -> tuple[str, str]:
@@ -35,10 +39,40 @@ def update_version(new_ver: str) -> None:
     VERSION_FILE.write_text(updated, encoding="utf-8")
 
 
+def certificate_thumbprint(value: str) -> str:
+    # 证书管理器复制出的指纹可能带空格和从左到右标记。
+    thumbprint = "".join(value.replace("\u200e", "").split()).upper()
+    if not re.fullmatch(r"[0-9A-F]{40}", thumbprint):
+        raise argparse.ArgumentTypeError("请输入证书的 40 位 SHA-1 指纹")
+    return thumbprint
+
+
+def sign_and_verify(tool: str, exe: Path, thumbprint: str, timestamp_url: str) -> None:
+    # /sha1 仅用于在当前用户的 My 证书库中选择证书。文件和时间戳都使用 SHA-256。
+    subprocess.run([
+        tool, "sign", "/sha1", thumbprint, "/fd", "SHA256",
+        "/tr", timestamp_url, "/td", "SHA256", str(exe),
+    ], check=True)
+    subprocess.run([tool, "verify", "/pa", "/tw", "/v", str(exe)], check=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="打包带版本号的 MusicLibrary Windows EXE")
     parser.add_argument("--version", help="可选：先更新 version.py 中的版本号再打包（如 1.1.0）")
+    parser.add_argument("--sign", metavar="THUMBPRINT", type=certificate_thumbprint,
+                        help="使用当前用户个人证书库中的代码签名证书，指定 SHA-1 指纹")
+    parser.add_argument("--timestamp-url", default="http://timestamp.digicert.com",
+                        help="签名时使用的 RFC 3161 时间戳服务地址")
     args = parser.parse_args()
+
+    if sys.platform != "win32":
+        parser.error("请在 Windows 上打包，PyInstaller 不支持跨平台生成 Windows EXE")
+    if not ICON.is_file():
+        parser.error(f"找不到应用图标 {ICON}")
+    if args.sign:
+        signtool = shutil.which("signtool.exe")
+        if not signtool:
+            parser.error("找不到 signtool.exe，请安装 Windows SDK 并将签名工具目录加入 PATH")
 
     if args.version:
         update_version(args.version)
@@ -58,6 +92,8 @@ def main() -> int:
         "--clean",
         "--onefile",
         "--windowed",
+        "--icon", str(ICON),
+        "--add-data", f"{ICON}:assets",
         "--name",
         exe_name,
         "--collect-data",
@@ -68,22 +104,32 @@ def main() -> int:
         "mutagen.id3",
         "--hidden-import",
         "mutagen.flac",
-        "--distpath",
-        str(ROOT / "dist"),
         "--workpath",
         str(ROOT / "build"),
         "--specpath",
         str(ROOT / "build"),
-        str(ROOT / "gui_app.py"),
     ]
-    res = subprocess.run(cmd, cwd=str(ROOT))
-    if res.returncode != 0:
-        return res.returncode
 
+    # 仅在请求的所有步骤均成功后替换 dist 中的成品。
     out_exe = ROOT / "dist" / f"{exe_name}.exe"
-    if out_exe.is_file():
-        size_mb = out_exe.stat().st_size / (1024 * 1024)
-        print(f"\n[OK] 打包完成：{out_exe} ({size_mb:.2f} MB)")
+    work = ROOT / "build"
+    work.mkdir(exist_ok=True)
+    try:
+        with TemporaryDirectory(dir=work) as staging:
+            cmd.extend(["--distpath", staging, str(ROOT / "gui_app.py")])
+            subprocess.run(cmd, cwd=ROOT, check=True)
+            exe = Path(staging) / out_exe.name
+            if args.sign:
+                sign_and_verify(signtool, exe, args.sign, args.timestamp_url)
+            out_exe.parent.mkdir(exist_ok=True)
+            exe.replace(out_exe)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"[ERROR] 打包或签名失败，未更新 dist 产物。{exc}", file=sys.stderr)
+        return 1
+
+    size_mb = out_exe.stat().st_size / (1024 * 1024)
+    status = "已签名并验证" if args.sign else "未签名，Windows 可能显示未知发布者"
+    print(f"\n[OK] {out_exe} ({size_mb:.2f} MB) [{status}]")
     return 0
 
 
