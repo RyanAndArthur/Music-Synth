@@ -24,6 +24,15 @@ unmatched/
 *.m4a
 *.ogg
 *.opus
+*.ape
+*.wv
+*.wvc
+*.aif
+*.aiff
+*.aifc
+*.wma
+*.aac
+*.cue
 *.lrc
 
 # OS / IDE

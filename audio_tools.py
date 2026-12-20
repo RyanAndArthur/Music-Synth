@@ -9,9 +9,13 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from cue_sheet import CueTrack
 
 BITRATES = (128, 192, 256, 320)
 DEFAULT_BITRATE = 320
@@ -64,7 +68,7 @@ class AudioInfo:
     cover_index: int | None
 
     def needs_mp3(self, target: int) -> bool:
-        if self.codec in ("flac", "alac") or self.codec.startswith("pcm_"):
+        if self.codec in ("flac", "alac", "ape", "wavpack", "wmalossless") or self.codec.startswith("pcm_"):
             return True
         # AAC 等编码器报告的是平均值，标称 128 kbps 可能实测为 128011 bps。
         return round(self.bitrate / 1000) > target
@@ -89,7 +93,19 @@ def probe(path: Path) -> AudioInfo:
             raise ValueError("无有效时长")
         codec = audio["codec_name"]
         bitrate = int(audio.get("bit_rate") or 0)
-        if not bitrate and codec in ("opus", "vorbis", "aac", "mp3"):
+        if codec == "aac" and path.suffix.lower() == ".aac":
+            # 裸 ADTS 无时长索引，VBR 文件仅靠前几帧估算容易导致转码校验误报。
+            packets = _run("ffprobe", "-protocol_whitelist", "file", "-select_streams", "a:0",
+                           "-show_entries", "packet=duration_time,size", "-of", "csv=p=0", src)
+            seconds = size = 0
+            for line in packets.splitlines():
+                fields = line.split(",")
+                if len(fields) >= 2 and fields[0] != "N/A" and fields[1].isdigit():
+                    seconds += float(fields[0])
+                    size += int(fields[1])
+            if seconds > 0:
+                duration, bitrate = seconds, round(size * 8 / seconds)
+        elif not bitrate and codec in ("opus", "vorbis", "aac", "mp3", "wmav1", "wmav2", "wmapro", "wmavoice"):
             packets = _run("ffprobe", "-protocol_whitelist", "file", "-select_streams", "a:0",
                            "-show_entries", "packet=size", "-of", "csv=p=0", src)
             sizes = (line.split(",", 1)[0] for line in packets.splitlines())
@@ -99,17 +115,26 @@ def probe(path: Path) -> AudioInfo:
         raise AudioError(f"无法读取音轨信息：{path.name}") from exc
 
 
-def transcode(src: Path, dest: Path, info: AudioInfo, target: int) -> None:
+def transcode(src: Path, dest: Path, info: AudioInfo, target: int, track: CueTrack | None = None) -> None:
     """仅写入调用方创建的临时路径，保留原有的音频元数据和内嵌封面。"""
-    if target not in BITRATES:
+    if target not in BITRATES and not (track and target == 0):
         raise AudioError(f"不支持的 MP3 码率：{target}")
     # MPEG-1 Layer III 才能提供全部四档码率。保留常用采样率及单声道。
     rate = info.sample_rate if info.sample_rate in (32000, 44100, 48000) else 44100
     cover = [] if info.cover_index is None else ["-map", f"0:{info.cover_index}", "-c:v", "copy"]
+    options = ["-map_metadata", "0"]
+    if track:
+        trim = f"atrim=start_sample={track.start}"
+        if track.end is not None:
+            trim += f":end_sample={track.end}"
+        # 丢弃整盘标题、章节和时间戳。前后两轨共用同一个样本边界。
+        options = ["-map_metadata", "-1", "-map_chapters", "-1", "-af", trim + ",asetpts=PTS-STARTPTS"]
+    encoder = (["-c:a", "libmp3lame", "-b:a", f"{target}k", "-ar", str(rate),
+                "-ac", str(min(info.channels, 2)), "-f", "mp3"] if target else
+               ["-c:a", "flac", "-f", "flac"])
     _run(
         "ffmpeg", "-nostdin", "-n", "-xerror", "-protocol_whitelist", "file", "-i", str(src.resolve()),
-        "-map", "0:a:0", *cover, "-map_metadata", "0", "-c:a", "libmp3lame", "-b:a", f"{target}k",
-        "-ar", str(rate), "-ac", str(min(info.channels, 2)), "-f", "mp3", str(dest.resolve()),
+        "-map", "0:a:0", *cover, *options, *encoder, str(dest.resolve()),
         timeout=max(120, int(info.duration)),
     )
 
@@ -120,6 +145,10 @@ def verify_mp3(path: Path, source: AudioInfo, target: int) -> None:
         raise AudioError(f"目标码率校验失败，期望 MP3 {target} kbps，实际 {output.codec} {output.bitrate} bps")
     if abs(source.duration - output.duration) > 0.25:
         raise AudioError(f"转码前后时长不一致（{source.duration:.2f} → {output.duration:.2f} 秒）")
+    verify_decode(path, source)
+
+
+def verify_decode(path: Path, source: AudioInfo) -> None:
     _run("ffmpeg", "-nostdin", "-xerror", "-protocol_whitelist", "file", "-i", str(path.resolve()),
          "-map", "0:a:0", "-f", "null", "-", timeout=max(120, int(source.duration)))
 
@@ -129,25 +158,37 @@ class ArchiveCopy:
     source: Path
     info: AudioInfo
     target: int
+    track: CueTrack | None = None
 
     @property
     def encode(self) -> bool:
-        return self.info.needs_mp3(self.target)
+        return bool(self.target) if self.track else self.info.needs_mp3(self.target)
 
     @property
     def suffix(self) -> str:
-        return ".mp3" if self.encode else self.source.suffix.lower()
+        if self.encode:
+            return ".mp3"
+        return ".flac" if self.track else self.source.suffix.lower()
 
     @contextmanager
     def stage(self, destination: Path) -> Iterator[Path]:
         """在目标分区写入并验证，失败时保留旧副本和原件。"""
         with TemporaryDirectory(prefix=".music-", dir=destination.parent) as tmp:
             candidate = Path(tmp) / (".track" + self.suffix)
-            if self.encode:
-                transcode(self.source, candidate, self.info, self.target)
+            if self.track or self.encode:
+                transcode(self.source, candidate, self.info, self.target, self.track)
             else:
                 shutil.copyfile(self.source, candidate)
             yield candidate
+            expected = replace(self.info, duration=self.track.duration) if self.track else self.info
             if self.encode:
-                verify_mp3(candidate, self.info, self.target)
+                verify_mp3(candidate, expected, self.target)
+            elif self.track:
+                from mutagen.flac import FLAC
+                output = FLAC(candidate).info
+                tolerance = 1 if self.track.end is not None else round(expected.sample_rate * 0.25)
+                if (output.sample_rate != expected.sample_rate or output.channels != expected.channels or
+                        abs(output.total_samples - round(expected.duration * expected.sample_rate)) > tolerance):
+                    raise AudioError("FLAC 分轨采样数、采样率或声道不符")
+                verify_decode(candidate, expected)
             candidate.replace(destination)

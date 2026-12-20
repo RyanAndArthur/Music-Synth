@@ -8,7 +8,7 @@
      - 保存到源目录 (save_to_source_dir=True)：只需选 input，直接在每首歌原所在文件夹重命名并生成同名 .lrc / .json / .jpg
      - 独立子文件夹 (per_song_folder=True)：归档至 library/<歌手 - 歌名>/
      - 单目录平铺 (per_song_folder=False)：全部平铺归档至 library/
-  4. 全面支持 MP3 / FLAC / M4A / OGG / OPUS 标签写入，具备断网防误移保护与单曲异常隔离
+  4. 支持常见有损与无损音频的标签写入，具备断网防误移保护与单曲异常隔离
 """
 
 from __future__ import annotations
@@ -34,7 +34,9 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from audio_tags import AUDIO_EXTS, FORMATS, read_embedded, write_embedded
 from audio_tools import ArchiveCopy, AudioError, BITRATES, DEFAULT_BITRATE, probe
+from cue_sheet import CueTrack, OUTPUT_MARKER, expand_cues
 from db import connect_db, rebuild_index_from_library, upsert_song
 
 console = Console()
@@ -117,6 +119,7 @@ class SongMetadata:
     source_id: str = ""
     match_score: float = 0.0
     primary_artist: str = ""
+    track_number: int = 0
 
 
 @dataclasses.dataclass
@@ -206,7 +209,7 @@ def parse_song_name(raw_name: str) -> tuple[str, str]:
 def read_audio_hints(audio_path: Path) -> tuple[str, str, int]:
     """
     读取原音频文件自带的内嵌标题、歌手标签与精确本地时长（毫秒）。
-    全面覆盖 MP3 / FLAC / WAV / M4A / OGG / OPUS，确保时长校验 100% 可靠。
+    对 APEv2、ASF 和内嵌 ID3 使用相应的容器读取器。
     """
     title = ""
     artist = ""
@@ -214,6 +217,9 @@ def read_audio_hints(audio_path: Path) -> tuple[str, str, int]:
     try:
         import mutagen
 
+        if audio_path.suffix.lower() in FORMATS:
+            info = read_embedded(audio_path)
+            return info.title, info.artist, info.duration_ms
         easy = mutagen.File(audio_path, easy=True)
         if easy is not None:
             if getattr(easy, "info", None) and getattr(easy.info, "length", 0):
@@ -1034,37 +1040,10 @@ def write_audio_tags(audio_path: Path, meta: SongMetadata, cover_data: tuple[byt
     ext = audio_path.suffix.lower()
     lrc_body = meta.synced_lyrics or meta.plain_lyrics
     try:
-        if ext == ".mp3":
-            from mutagen.id3 import APIC, ID3, TALB, TCON, TDRC, TIT2, TPE1, USLT, error as id3_error
-
-            try:
-                tags = ID3(audio_path)
-            except id3_error:
-                tags = ID3()
-
-            tags.delall("TIT2")
-            tags.add(TIT2(encoding=3, text=meta.title))
-            if meta.artist:
-                tags.delall("TPE1")
-                tags.add(TPE1(encoding=3, text=meta.artist))
-            if meta.album:
-                tags.delall("TALB")
-                tags.add(TALB(encoding=3, text=meta.album))
-            if meta.styles:
-                tags.delall("TCON")
-                tags.add(TCON(encoding=3, text=meta.styles))
-            if meta.release_year:
-                tags.delall("TDRC")
-                tags.add(TDRC(encoding=3, text=meta.release_year))
-            if lrc_body:
-                tags.delall("USLT")
-                tags.add(USLT(encoding=3, lang="chi", desc="", text=lrc_body))
-            if cover_data is not None:
-                img_bytes, mime = cover_data
-                tags.delall("APIC")
-                tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=img_bytes))
-
-            tags.save(audio_path)
+        if ext in FORMATS or ext == ".mp3":
+            write_embedded(audio_path, meta.styles, title=meta.title, artist=meta.artist,
+                           album=meta.album, year=meta.release_year, lyrics=lrc_body, cover=cover_data,
+                           track=meta.track_number)
             return True
 
         if ext == ".flac":
@@ -1072,6 +1051,8 @@ def write_audio_tags(audio_path: Path, meta: SongMetadata, cover_data: tuple[byt
 
             audio = FLAC(audio_path)
             audio["title"] = meta.title
+            if meta.track_number:
+                audio["tracknumber"] = str(meta.track_number)
             if meta.artist:
                 audio["artist"] = meta.artist
             if meta.album:
@@ -1269,7 +1250,7 @@ def collect_audio_files(
                 continue
             cand = root_path / d
             try:
-                if cand.resolve() in excluded_resolved:
+                if cand.resolve() in excluded_resolved or (cand / OUTPUT_MARKER).is_file():
                     continue
             except Exception:
                 pass
@@ -1373,6 +1354,8 @@ def _write_sidecars_and_upsert(
             "plain_lyrics": meta.plain_lyrics,
             "updated_at": now_str,
         }
+        if meta.track_number:
+            info_data["track_number"] = meta.track_number
         info_path.write_text(json.dumps(info_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
     upsert_song(
@@ -1420,7 +1403,9 @@ def run_organize_batch(
     naming_cfg = cfg.get("naming", {})
     org_cfg = cfg.get("organize", {})
 
-    supported_exts = {e.lower() for e in org_cfg.get("supported_extensions", [".mp3", ".flac", ".wav", ".m4a", ".ogg", ".opus"])}
+    supported_exts = {e.lower() for e in org_cfg.get("supported_extensions", AUDIO_EXTS)}
+    split_cue = bool(org_cfg.get("split_cue", True))
+    supported_exts.discard(".cue")
     recursive_scan = bool(org_cfg.get("recursive_scan", True))
     save_to_source_dir = bool(org_cfg.get("save_to_source_dir", False))
     compress = bool(org_cfg.get("compress_audio", False))
@@ -1457,23 +1442,39 @@ def run_organize_batch(
     exclude_tuple = () if save_to_source_dir else (library_dir, unmatched_dir)
     files = selected_files if selected_files is not None else collect_audio_files(
         input_dir=input_dir,
-        supported_exts=supported_exts,
+        supported_exts=supported_exts | {".cue"} if split_cue else supported_exts,
         recursive=recursive_scan,
         exclude_dirs=exclude_tuple,
     )
 
-    total = len(files)
+    rows: list[dict[str, str]] = []
+
+    def cue_error(sheet: Path, reason: str) -> None:
+        emit("error", f"CUE 分轨失败，已保留原件：{sheet.name}（{reason}）")
+        rows.append({"orig": sheet.name, "status": "曲目表异常", "name": "-", "styles": "-", "lrc": "-"})
+
+    if split_cue:
+        tasks, protected = expand_cues(files, supported_exts, selected_files is not None or input_dir.is_file(), cue_error)
+    else:
+        tasks = [p for p in files if p.suffix.lower() != ".cue"]
+        protected = set()
+        if len(tasks) != len(files):
+            emit("warn", "已关闭自动分轨，跳过所选 CUE")
+    total = len(tasks)
+    sheet_errors = len(rows)
     if compress:
         library_root = library_dir.resolve()
-        if any(p.resolve().is_relative_to(library_root) for p in files):
+        if any(p.resolve().is_relative_to(library_root) for p in (*files, *protected)):
             raise ValueError("压缩时存储目录不能包含原件，请选择独立目录")
     if total == 0:
         mode_hint = "（已开启递归扫描子目录）" if recursive_scan else "（仅扫描顶层目录）"
-        emit("warn", f"输入目录中没有找到可处理的音频文件{mode_hint}：{input_dir}")
+        if not sheet_errors:
+            emit("warn", f"输入目录中没有找到可处理的音频文件{mode_hint}：{input_dir}")
         if on_progress is not None:
             on_progress(0, 0, "")
         return {
-            "ok": 0, "skipped": 0, "missed": 0, "errors": 0, "stopped": False, "total": 0, "rows": [],
+            "ok": 0, "skipped": 0, "missed": 0, "errors": sheet_errors, "stopped": False, "total": 0, "rows": rows,
+            "cue_tracks": 0, "cue_errors": sheet_errors,
             "artist_folders": 0, "transcoded": 0, "copied": 0, "compression_errors": 0,
             "original_bytes": 0, "archive_bytes": 0,
         }
@@ -1496,14 +1497,19 @@ def run_organize_batch(
     ok_cnt = 0
     skip_cnt = 0
     miss_cnt = 0
-    err_cnt = 0
+    err_cnt = sheet_errors
+    split_count = 0
     encoded = copied = failed = original_bytes = archive_bytes = 0
     artists: set[str] = set()
     stopped = False
-    rows: list[dict[str, str]] = []
+    track_count = sum(isinstance(t, CueTrack) for t in tasks)
+    if track_count:
+        emit("info", f"CUE 自动分轨共 {track_count} 轨，保留原盘和曲目表")
 
     try:
-        for idx, src_file in enumerate(files, start=1):
+        for idx, task in enumerate(tasks, start=1):
+            track = task if isinstance(task, CueTrack) else None
+            src_file = track.source if track else task
             if stop_event is not None and stop_event.is_set():
                 stopped = True
                 emit("warn", f"已收到停止指令，安全终止（已完成 {idx - 1}/{total} 首）。")
@@ -1514,16 +1520,22 @@ def run_organize_batch(
             except Exception:
                 display_name = src_file.name
 
+            if track:
+                display_name = f"{track.sheet.name} · {track.number:02d} {track.title}"
             if on_progress is not None:
                 on_progress(idx - 1, total, display_name)
 
             try:
-                tag_title, tag_artist, local_dur_ms = read_audio_hints(src_file)
+                if track:
+                    tag_title, tag_artist = track.title, track.artist
+                    local_dur_ms = round(track.duration * 1000)
+                else:
+                    tag_title, tag_artist, local_dur_ms = read_audio_hints(src_file)
                 dur_tag = f" [时长 {fmt_ms(local_dur_ms)}]" if local_dur_ms > 0 else ""
                 emit("info", f"[{idx}/{total}] 正在检索：{display_name}{dur_tag}")
 
                 meta, used_query, is_net_err, reject_reason = query_song_multi_source(
-                    src_file.stem,
+                    tag_title if track else src_file.stem,
                     session,
                     tag_title=tag_title,
                     tag_artist=tag_artist,
@@ -1532,6 +1544,17 @@ def run_organize_batch(
                     max_duration_diff_sec=max_duration_diff_sec,
                 )
 
+                if track:
+                    if meta is None:
+                        emit("warn", f"  {reject_reason or '未获取在线信息'}，使用 CUE 曲目信息")
+                        meta = SongMetadata("", "", source="CUE")
+                    # 保留用户的曲名、表演者和专辑，在线结果补充歌词、封面和缺失字段。
+                    meta = dataclasses.replace(
+                        meta, title=track.title or meta.title or f"{track.sheet.stem} - {track.number:02d}",
+                        artist=track.artist or meta.artist, album=track.album or meta.album,
+                        release_year=track.year or meta.release_year, track_number=track.number,
+                        primary_artist="" if track.artist else meta.primary_artist, duration_ms=local_dur_ms,
+                    )
                 if meta is None:
                     if is_net_err:
                         emit("error", f"  网络连接失败或音源接口超时，为保护原文件安全暂不移动：{src_file.name}")
@@ -1556,15 +1579,26 @@ def run_organize_batch(
                     continue
 
                 unified_name = format_unified_name(naming_pattern, meta)
-                plan = ArchiveCopy(src_file, probe(src_file), bitrate) if compress else None
+                if track:
+                    plan = ArchiveCopy(src_file, track.info, bitrate if compress else 0, track)
+                else:
+                    plan = ArchiveCopy(src_file, probe(src_file), bitrate) if compress else None
                 suffix = plan.suffix if plan else src_file.suffix.lower()
                 root = src_file.parent if save_to_source_dir else library_dir
+                if track and save_to_source_dir:
+                    root = src_file.parent / (sanitize_filename(track.sheet.stem) + " (分轨)")
+                    if root.is_symlink() or root.resolve().parent != src_file.parent:
+                        raise AudioError("分轨输出目录必须位于原盘旁")
+                    root.mkdir(exist_ok=True)
+                    (root / OUTPUT_MARKER).touch(exist_ok=True)
                 dest_audio = archive_path(root, meta, unified_name, suffix, by_artist, per_song_folder)
                 song_folder = dest_audio.parent
                 if not song_folder.resolve().is_relative_to(root.resolve()):
                     raise ValueError("目标目录超出了所选曲库范围")
                 song_folder.mkdir(parents=True, exist_ok=True)
 
+                if dest_audio.resolve() in protected:
+                    raise AudioError("归档路径与 CUE 原盘重合")
                 same_file = is_same_file_path(src_file, dest_audio)
                 if plan and (same_file or dest_audio.is_symlink()):
                     raise AudioError("归档路径指向原件或符号链接，已取消写入")
@@ -1645,7 +1679,7 @@ def run_organize_batch(
                             cand_folder = cand_audio.parent
                             if not cand_folder.resolve().is_relative_to(root.resolve()):
                                 raise ValueError("目标目录超出了所选曲库范围")
-                            if not cand_audio.exists():
+                            if not cand_audio.exists() and not cand_audio.is_symlink():
                                 unified_name = cand_uname
                                 song_folder = cand_folder
                                 song_folder.mkdir(parents=True, exist_ok=True)
@@ -1654,7 +1688,7 @@ def run_organize_batch(
                             dup_idx += 1
 
                     elif conflict_policy == "overwrite":
-                        if move_source:
+                        if move_source and not plan:
                             dest_audio.unlink(missing_ok=True)
                     else:
                         raise ValueError(f"不支持的同名冲突策略：{conflict_policy}")
@@ -1663,7 +1697,7 @@ def run_organize_batch(
                 # 在「保存到源目录」模式下，默认直接重命名原文件（除非用户显式关闭 move_source 希望保留旧名原文件副本）
                 if plan:
                     source_size = src_file.stat().st_size
-                    action = f"转为 MP3 {bitrate} kbps" if plan.encode else "保留原编码"
+                    action = f"转为 MP3 {bitrate} kbps" if plan.encode else ("分轨为 FLAC" if track else "保留原编码")
                     emit("info", f"  {action}  ·  {dest_audio.relative_to(root)}")
                 elif move_source:
                     shutil.move(str(src_file), str(dest_audio))
@@ -1687,8 +1721,11 @@ def run_organize_batch(
                 )
                 if by_artist:
                     artists.add(artist_directory(meta).casefold())
-                if plan:
-                    original_bytes += source_size
+                if track:
+                    split_count += 1
+                if plan and compress:
+                    # 整盘字节数只统计一次，按对应曲目时长分摊。
+                    original_bytes += round(source_size * track.duration / track.info.duration) if track else source_size
                     archive_bytes += dest_audio.stat().st_size
                     if plan.encode:
                         encoded += 1
@@ -1708,10 +1745,11 @@ def run_organize_batch(
                 })
 
             except AudioError as exc:
-                failed += 1
+                failed += int(compress)
                 err_cnt += 1
-                emit("error", f"  压缩归档失败，已保留原件：{src_file.name} ({exc})")
-                rows.append({"orig": display_name, "status": "压缩归档失败", "name": "-", "styles": "-", "lrc": "-"})
+                status = "分轨失败" if track else "归档失败"
+                emit("error", f"  {status}，已保留原件：{display_name} ({exc})")
+                rows.append({"orig": display_name, "status": status, "name": "-", "styles": "-", "lrc": "-"})
             except PermissionError as exc:
                 err_cnt += 1
                 emit("error", f"  处理失败（文件正被播放器或其他程序占用，请关闭占用后重试）：{src_file.name} ({exc})")
@@ -1736,6 +1774,8 @@ def run_organize_batch(
         conn.close()
 
     emit("info", f"任务结束：成功入库 {ok_cnt} 首 | 跳过/已同步 {skip_cnt} 首 | 未命中/时长拦截 {miss_cnt} 首 | 异常 {err_cnt} 首")
+    if track_count:
+        emit("info", f"本次新生成 {split_count} 轨，原盘与 CUE 已保留")
     if by_artist:
         emit("info", f"本次归档到 {len(artists)} 个歌手目录")
     if compress:
@@ -1746,6 +1786,8 @@ def run_organize_batch(
             emit("info", f"原件 {original_bytes / 1e6:.2f} MB → 副本 {archive_bytes / 1e6:.2f} MB，"
                          f"副本体积{change} {abs(diff) / 1e6:.2f} MB（{abs(diff) / original_bytes:.1%}）")
     return {
+        "cue_tracks": split_count,
+        "cue_errors": sheet_errors,
         "artist_folders": len(artists),
         "transcoded": encoded,
         "copied": copied,

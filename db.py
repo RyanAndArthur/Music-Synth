@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-AUDIO_EXTS = {".mp3", ".flac", ".wav", ".m4a", ".ogg", ".opus"}
+from audio_tags import AUDIO_EXTS, FORMATS, read_embedded, write_embedded
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS songs (
@@ -291,17 +291,8 @@ def _write_styles_to_audio_tag(audio_path: Path, clean_styles: list[str]) -> Non
         return
     ext = audio_path.suffix.lower()
     try:
-        if ext == ".mp3":
-            from mutagen.id3 import ID3, TCON, error as id3_error
-
-            try:
-                tags = ID3(audio_path)
-            except id3_error:
-                tags = ID3()
-            tags.delall("TCON")
-            if clean_styles:
-                tags.add(TCON(encoding=3, text=clean_styles))
-            tags.save(audio_path)
+        if ext in FORMATS or ext == ".mp3":
+            write_embedded(audio_path, clean_styles, styles_only=True)
         elif ext == ".flac":
             from mutagen.flac import FLAC
 
@@ -362,7 +353,7 @@ def update_song_styles(conn: sqlite3.Connection, song_id: int, new_styles: list[
         except Exception:
             pass
 
-    # 同步更新音频文件内嵌流派标签（支持 MP3 / FLAC / M4A / OGG / OPUS）
+    # 同步更新音频文件内嵌流派标签
     audio_path = Path(row["audio_path"])
     _write_styles_to_audio_tag(audio_path, clean)
     return True
@@ -393,7 +384,16 @@ def _extract_record_from_audio_only(audio_file: Path) -> dict[str, Any]:
     try:
         import mutagen
 
-        easy = mutagen.File(audio_file, easy=True)
+        if audio_file.suffix.lower() in FORMATS:
+            embedded = read_embedded(audio_file)
+            title, artist, album = embedded.title, embedded.artist, embedded.album
+            year, styles = embedded.year[:4], _dedup_styles(embedded.genre)
+            duration_ms = embedded.duration_ms
+            has_cover, plain_lyrics = bool(embedded.cover), embedded.lyrics
+            easy = raw_audio = None
+        else:
+            easy = mutagen.File(audio_file, easy=True)
+            raw_audio = mutagen.File(audio_file)
         if easy is not None:
             if getattr(easy, "info", None) and getattr(easy.info, "length", 0):
                 duration_ms = int(easy.info.length * 1000)
@@ -417,7 +417,6 @@ def _extract_record_from_audio_only(audio_file: Path) -> dict[str, Any]:
             for g in raw_genres:
                 styles.extend(_dedup_styles(str(g)))
 
-        raw_audio = mutagen.File(audio_file)
         if raw_audio is not None and raw_audio.tags is not None:
             ext = audio_file.suffix.lower()
             if ext == ".mp3":

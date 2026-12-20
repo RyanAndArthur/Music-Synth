@@ -12,6 +12,7 @@ from typing import Any
 
 import yaml
 
+from audio_tags import AUDIO_EXTS, LEGACY_EXTS
 from audio_tools import DEFAULT_BITRATE
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -27,7 +28,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "artist_folder": False,
     },
     "organize": {
-        "supported_extensions": [".mp3", ".flac", ".wav", ".m4a", ".ogg", ".opus"],
+        "supported_extensions": list(AUDIO_EXTS),
+        "split_cue": True,
         "recursive_scan": True,
         "save_to_source_dir": False,
         "compress_audio": False,
@@ -69,6 +71,10 @@ def load_or_init_config(config_path: Path | None = None) -> tuple[dict[str, Any]
     if cfg_file.is_file():
         raw = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
         merged = deep_merge(DEFAULT_CONFIG, raw)
+        # 仅迁移旧版默认列表。保存过分轨设置的配置采用用户当前指定的后缀。
+        old = raw.get("organize") or {}
+        if "split_cue" not in old and set(old.get("supported_extensions") or ()) == set(LEGACY_EXTS):
+            merged["organize"]["supported_extensions"] = list(AUDIO_EXTS)
         return merged, cfg_file
 
     cfg = copy.deepcopy(DEFAULT_CONFIG)

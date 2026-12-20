@@ -42,6 +42,7 @@ from db import (
     search_songs,
     update_song_styles,
 )
+from audio_tags import AUDIO_EXTS, FORMATS, read_embedded
 from audio_tools import BITRATES, DEFAULT_BITRATE, tools_ready
 from organize_music import SongMetadata, archive_path, format_unified_name, run_organize_batch
 from version import APP_NAME, __version__
@@ -74,13 +75,15 @@ def parse_duration_for_sort(val: str) -> int:
 
 
 def extract_cover_image(audio_path: Path, folder_path: Path, size: tuple[int, int] = (92, 92)) -> Image.Image | None:
-    """优先从音频内嵌标签（MP3 / FLAC / M4A / OGG / OPUS）或同目录同名封面图提取专辑封面。"""
+    """优先从音频内嵌标签或同目录同名封面图提取专辑封面。"""
     img_bytes: bytes | None = None
 
     if audio_path.is_file():
         ext = audio_path.suffix.lower()
         try:
-            if ext == ".mp3":
+            if ext in FORMATS:
+                img_bytes = read_embedded(audio_path).cover
+            elif ext == ".mp3":
                 from mutagen.id3 import ID3
 
                 tags = ID3(audio_path)
@@ -342,6 +345,7 @@ class MusicLibraryApp(ctk.CTk):
         archive_row = ctk.CTkFrame(ctrl_card, fg_color="transparent")
         archive_row.grid(row=1, column=0, padx=18, pady=(0, 12), sticky="ew")
         self.var_artist_folder = tk.BooleanVar()
+        self.var_split_cue = tk.BooleanVar(value=True)
         self.var_compress = tk.BooleanVar()
         self.var_bitrate = tk.StringVar(value=f"{DEFAULT_BITRATE} kbps")
 
@@ -357,11 +361,12 @@ class MusicLibraryApp(ctk.CTk):
             ("导出封面", self.var_org_save_cover),
             ("校验时长", self.var_org_verify_dur),
             ("按歌手归档", self.var_artist_folder),
+            ("CUE 自动分轨", self.var_split_cue),
             ("压缩为 MP3", self.var_compress),
         )
         for label, var in options:
             check = ctk.CTkCheckBox(
-                archive_row if var in (self.var_artist_folder, self.var_compress) else opt_row,
+                archive_row if var in (self.var_artist_folder, self.var_split_cue, self.var_compress) else opt_row,
                 text=label, variable=var, width=1, checkbox_width=18, checkbox_height=18,
                 font=ctk.CTkFont(family=FONT_FAMILY, size=13), command=self._on_toggle_quick_options,
             )
@@ -372,6 +377,8 @@ class MusicLibraryApp(ctk.CTk):
                 self.chk_source = check
             elif var is self.var_artist_folder:
                 self.chk_artist_folder = check
+            elif var is self.var_split_cue:
+                self.chk_split_cue = check
             elif var is self.var_compress:
                 self.chk_compress = check
         self.quick_bitrate = self._bitrate_menu(archive_row, self._on_toggle_quick_options)
@@ -767,10 +774,11 @@ class MusicLibraryApp(ctk.CTk):
         self.sw_recursive_scan = option(9, "扫描读取目录下的所有子文件夹", self.var_org_recursive)
         self.sw_artist_folder = option(10, "按歌手归档，合唱歌曲归入第一位歌手的目录", self.var_artist_folder)
         self.sw_per_song = option(11, "每首歌创建独立子文件夹", self.var_org_per_song)
-        self.sw_compress = option(12, "压缩为 MP3", self.var_compress)
+        self.sw_split_cue = option(12, "CUE 自动分轨，保留原盘和 CUE。默认输出 FLAC，开启压缩后输出 MP3", self.var_split_cue)
+        self.sw_compress = option(13, "压缩为 MP3", self.var_compress)
         self.sw_compress.grid_configure(columnspan=1)
         audio_row = ctk.CTkFrame(scroll, fg_color="transparent")
-        audio_row.grid(row=12, column=1, columnspan=2, padx=4, sticky="w")
+        audio_row.grid(row=13, column=1, columnspan=2, padx=4, sticky="w")
         self.settings_bitrate = self._bitrate_menu(audio_row, self._auto_save_switch_change)
         self.settings_bitrate.pack(side="left")
         ready = tools_ready()
@@ -779,15 +787,15 @@ class MusicLibraryApp(ctk.CTk):
             text_color=ui.MUTED if ready else ui.RED,
         ).pack(side="left", padx=16)
         ctk.CTkLabel(
-            scroll, text="仅压缩归档副本。保留所有原件，已达目标码率或更低的有损音频保留原编码。",
+            scroll, text="压缩时保留原件。普通有损单曲的码率不超过目标时，保留原编码。",
             text_color=ui.MUTED, font=ctk.CTkFont(family=FONT_FAMILY, size=12),
-        ).grid(row=13, column=0, columnspan=3, padx=14, pady=(0, 6), sticky="w")
+        ).grid(row=14, column=0, columnspan=3, padx=14, pady=(0, 6), sticky="w")
 
         ctk.CTkLabel(
             scroll,
             text="时长校验与元数据", text_color=ui.GOLD,
             font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
-        ).grid(row=14, column=0, columnspan=3, padx=12, pady=(16, 8), sticky="w")
+        ).grid(row=15, column=0, columnspan=3, padx=12, pady=(16, 8), sticky="w")
 
         self.sw_verify_duration = ctk.CTkSwitch(
             scroll, variable=self.var_org_verify_dur,
@@ -795,13 +803,13 @@ class MusicLibraryApp(ctk.CTk):
             font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
             command=self._auto_save_switch_change,
         )
-        self.sw_verify_duration.grid(row=15, column=0, columnspan=3, padx=14, pady=6, sticky="w")
+        self.sw_verify_duration.grid(row=16, column=0, columnspan=3, padx=14, pady=6, sticky="w")
 
         ctk.CTkLabel(scroll, text="允许最大时长误差（秒）：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
-            row=16, column=0, padx=(14, 8), pady=6, sticky="w"
+            row=17, column=0, padx=(14, 8), pady=6, sticky="w"
         )
         dur_row = ctk.CTkFrame(scroll, fg_color="transparent")
-        dur_row.grid(row=16, column=1, columnspan=2, padx=4, pady=6, sticky="w")
+        dur_row.grid(row=17, column=1, columnspan=2, padx=4, pady=6, sticky="w")
         self.var_max_dur_diff = tk.StringVar()
         ctk.CTkEntry(dur_row, textvariable=self.var_max_dur_diff, width=100, font=ctk.CTkFont(family=FONT_FAMILY, size=12)).pack(
             side="left", padx=(0, 10)
@@ -819,7 +827,7 @@ class MusicLibraryApp(ctk.CTk):
             font=ctk.CTkFont(family=FONT_FAMILY, size=13),
             command=self._auto_save_switch_change,
         )
-        self.sw_move_source.grid(row=17, column=0, columnspan=3, padx=14, pady=6, sticky="w")
+        self.sw_move_source.grid(row=18, column=0, columnspan=3, padx=14, pady=6, sticky="w")
 
         self.sw_move_unmatched = ctk.CTkSwitch(
             scroll,
@@ -827,7 +835,7 @@ class MusicLibraryApp(ctk.CTk):
             font=ctk.CTkFont(family=FONT_FAMILY, size=13),
             command=self._auto_save_switch_change,
         )
-        self.sw_move_unmatched.grid(row=18, column=0, columnspan=3, padx=14, pady=6, sticky="w")
+        self.sw_move_unmatched.grid(row=19, column=0, columnspan=3, padx=14, pady=6, sticky="w")
 
         self.sw_write_tags = ctk.CTkSwitch(
             scroll,
@@ -835,7 +843,7 @@ class MusicLibraryApp(ctk.CTk):
             font=ctk.CTkFont(family=FONT_FAMILY, size=13),
             command=self._auto_save_switch_change,
         )
-        self.sw_write_tags.grid(row=19, column=0, columnspan=3, padx=14, pady=6, sticky="w")
+        self.sw_write_tags.grid(row=20, column=0, columnspan=3, padx=14, pady=6, sticky="w")
 
         self.sw_save_cover = ctk.CTkSwitch(
             scroll, variable=self.var_org_save_cover,
@@ -843,10 +851,10 @@ class MusicLibraryApp(ctk.CTk):
             font=ctk.CTkFont(family=FONT_FAMILY, size=13),
             command=self._auto_save_switch_change,
         )
-        self.sw_save_cover.grid(row=20, column=0, columnspan=3, padx=14, pady=6, sticky="w")
+        self.sw_save_cover.grid(row=21, column=0, columnspan=3, padx=14, pady=6, sticky="w")
 
         ctk.CTkLabel(scroll, text="同名歌曲冲突策略：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
-            row=21, column=0, padx=(14, 8), pady=8, sticky="w"
+            row=22, column=0, padx=(14, 8), pady=8, sticky="w"
         )
         self.opt_conflict = ctk.CTkOptionMenu(
             scroll,
@@ -854,22 +862,22 @@ class MusicLibraryApp(ctk.CTk):
             font=ctk.CTkFont(family=FONT_FAMILY, size=12),
             command=lambda _v: self._auto_save_switch_change(),
         )
-        self.opt_conflict.grid(row=21, column=1, columnspan=2, padx=(4, 14), pady=8, sticky="ew")
+        self.opt_conflict.grid(row=22, column=1, columnspan=2, padx=(4, 14), pady=8, sticky="ew")
 
         ctk.CTkLabel(scroll, text="联网检索间隔（秒）：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
-            row=22, column=0, padx=(14, 8), pady=8, sticky="w"
+            row=23, column=0, padx=(14, 8), pady=8, sticky="w"
         )
         self.var_delay = tk.StringVar()
         ctk.CTkEntry(scroll, textvariable=self.var_delay, width=100, font=ctk.CTkFont(family=FONT_FAMILY, size=12)).grid(
-            row=22, column=1, padx=4, pady=8, sticky="w"
+            row=23, column=1, padx=4, pady=8, sticky="w"
         )
 
         ctk.CTkLabel(scroll, text="支持的音频后缀：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
-            row=23, column=0, padx=(14, 8), pady=8, sticky="w"
+            row=24, column=0, padx=(14, 8), pady=8, sticky="w"
         )
         self.var_exts = tk.StringVar()
         ctk.CTkEntry(scroll, textvariable=self.var_exts, font=ctk.CTkFont(family=FONT_FAMILY, size=12)).grid(
-            row=23, column=1, columnspan=2, padx=(4, 14), pady=8, sticky="ew"
+            row=24, column=1, columnspan=2, padx=(4, 14), pady=8, sticky="ew"
         )
 
         save_bar = ctk.CTkFrame(page, fg_color="transparent")
@@ -956,8 +964,8 @@ class MusicLibraryApp(ctk.CTk):
         for widget in (self.sw_move_unmatched, self.ent_set_unmatched, self.btn_set_unmatched):
             widget.configure(state="disabled" if in_source_mode or compress else "normal")
         self.lbl_copy_mode.configure(
-            text="保留原件，低码率歌曲免转码" if compress else
-                 ("源目录模式下不可归档或压缩" if in_source_mode else "开启压缩后仅复制入库"),
+            text="保留原件" if compress else
+                 ("分轨为 FLAC" if self.var_split_cue.get() else ""),
         )
         self._update_naming_preview()
 
@@ -980,6 +988,7 @@ class MusicLibraryApp(ctk.CTk):
             self.var_org_recursive.set(bool(org.get("recursive_scan", True)))
             self.var_org_per_song.set(bool(naming.get("per_song_folder", True)))
             self.var_artist_folder.set(bool(naming.get("artist_folder", False)))
+            self.var_split_cue.set(bool(org.get("split_cue", True)))
             self.var_compress.set(bool(org.get("compress_audio", False)))
             bitrate = org.get("bitrate_kbps", DEFAULT_BITRATE)
             self.var_bitrate.set(f"{bitrate if bitrate in BITRATES else DEFAULT_BITRATE} kbps")
@@ -995,7 +1004,7 @@ class MusicLibraryApp(ctk.CTk):
             default_disp = list(CONFLICT_DISPLAY_TO_KEY.keys())[0]
             self.opt_conflict.set(CONFLICT_KEY_TO_DISPLAY.get(conflict_key, default_disp))
             self.var_delay.set(str(org.get("request_delay_sec", 0.35)))
-            exts = org.get("supported_extensions") or [".mp3", ".flac", ".wav", ".m4a", ".ogg", ".opus"]
+            exts = org.get("supported_extensions") or AUDIO_EXTS
             self.var_exts.set(", ".join(exts))
 
             self._sync_organize_path_labels()
@@ -1092,7 +1101,7 @@ class MusicLibraryApp(ctk.CTk):
             max_dur_val = float(self.cfg.get("organize", {}).get("max_duration_diff_sec", 10.0))
 
         raw_exts = [e.strip().lower() for e in self.var_exts.get().replace("，", ",").split(",") if e.strip()]
-        clean_exts = [e if e.startswith(".") else f".{e}" for e in raw_exts] or [".mp3", ".flac", ".wav", ".m4a"]
+        clean_exts = [e if e.startswith(".") else f".{e}" for e in raw_exts] or list(AUDIO_EXTS)
 
         self.cfg["paths"]["input"] = self.var_set_input.get().strip() or "input"
         # 在源目录模式下输入框被禁用，仅使用 var_set_library 中的已存值
@@ -1162,6 +1171,7 @@ class MusicLibraryApp(ctk.CTk):
             recursive_scan=self.var_org_recursive.get(),
             verify_duration=self.var_org_verify_dur.get(),
             save_cover_file=self.var_org_save_cover.get(),
+            split_cue=self.var_split_cue.get(),
             compress_audio=self.var_compress.get(),
             bitrate_kbps=int(self.var_bitrate.get().split()[0]),
             move_source=bool(self.sw_move_source.get()),
@@ -1238,7 +1248,8 @@ class MusicLibraryApp(ctk.CTk):
         self._sync_quick_paths_before_run()
         chosen = filedialog.askopenfilenames(
             title="选择要整理入库的歌曲文件",
-            filetypes=[("音频文件", "*.mp3 *.flac *.wav *.m4a *.ogg *.opus"), ("所有文件", "*.*")],
+            filetypes=[("音频文件和 CUE", " ".join("*" + ext for ext in (*AUDIO_EXTS, ".cue"))),
+                       ("CUE 曲目表", "*.cue"), ("所有文件", "*.*")],
         )
         if not chosen:
             return

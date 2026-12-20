@@ -25,15 +25,15 @@ from zipfile import BadZipFile, ZipFile
 ROOT = Path(__file__).resolve().parent
 VERSION_FILE = ROOT / "version.py"
 ICON = ROOT / "assets" / "MusicLibrary.ico"
-AUDIO_URL = "https://github.com/RyanAndArthur/Music-Synth/releases/download/v1.1.2/audio-tools.zip"
-AUDIO_SHA256 = "adb2ecf9b856c5c61147acd9c3ad41a6166f6a78dd8e1e470a9e7349307bc6cf"
+AUDIO_URL = "https://github.com/RyanAndArthur/Music-Synth/releases/download/v1.1.3/audio-tools.zip"
+AUDIO_SHA256 = "1be8a02526a315869a5690498e50eb93dbe71f9cf88085266e552d3a6c761940"
 AUDIO_FILES = ("ffmpeg.exe", "ffprobe.exe", "FFmpeg-LGPL.txt", "LAME-COPYING.txt", "LAME-LICENSE.txt")
 
 
 def prepare_tools(work: Path, archive: Path | None) -> Path:
     """CI 使用同一次构建的工具包。本地首次打包下载并校验已发布的工具包。"""
     if archive is None:
-        archive = work / "audio-tools.zip"
+        archive = work / f"audio-tools-{AUDIO_SHA256[:12]}.zip"
         if not archive.is_file():
             print("正在下载 Windows 音频打包工具…")
             with urlopen(AUDIO_URL, timeout=90) as response:
