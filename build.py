@@ -27,6 +27,7 @@ VERSION_FILE = ROOT / "version.py"
 ICON = ROOT / "assets" / "MusicLibrary.ico"
 AUDIO_URL = "https://github.com/RyanAndArthur/Music-Synth/releases/download/v1.1.2/audio-tools.zip"
 AUDIO_SHA256 = "adb2ecf9b856c5c61147acd9c3ad41a6166f6a78dd8e1e470a9e7349307bc6cf"
+AUDIO_FILES = ("ffmpeg.exe", "ffprobe.exe", "FFmpeg-LGPL.txt", "LAME-COPYING.txt", "LAME-LICENSE.txt")
 
 
 def prepare_tools(work: Path, archive: Path | None) -> Path:
@@ -44,7 +45,7 @@ def prepare_tools(work: Path, archive: Path | None) -> Path:
             raise ValueError("音频工具校验失败。自行编译时请通过 --audio-tools 指定工具包")
     folder = work / "audio"
     with ZipFile(archive) as bundle:
-        for name in ("ffmpeg.exe", "ffprobe.exe", "FFmpeg-LGPL.txt", "LAME-COPYING.txt", "LAME-LICENSE.txt"):
+        for name in AUDIO_FILES:
             bundle.extract(name, folder)
     return folder
 
@@ -143,7 +144,8 @@ def main() -> int:
     work.mkdir(exist_ok=True)
     try:
         audio = prepare_tools(work, args.audio_tools)
-        cmd.extend(["--add-data", f"{audio}:audio"])
+        for name in AUDIO_FILES:
+            cmd.extend(["--add-data", f"{audio / name}:audio"])
         with TemporaryDirectory(dir=work) as staging:
             cmd.extend(["--distpath", staging, str(ROOT / "gui_app.py")])
             subprocess.run(cmd, cwd=ROOT, check=True)

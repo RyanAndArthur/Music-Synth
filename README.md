@@ -16,9 +16,32 @@
 ## 快速开始
 
 ### 方式一：直接使用绿色版 EXE（推荐）
-从 [GitHub Releases](https://github.com/RyanAndArthur/Music-Synth/releases/latest) 下载最新版的 `MusicLibrary_vX.Y.Z.exe`，放到任意目录直接双击运行即可（无需安装 Python）。
+从 [GitHub Releases](https://github.com/RyanAndArthur/Music-Synth/releases/latest) 下载最新版的 `MusicLibrary_vX.Y.Z.exe`，放到可写目录直接双击运行即可。Windows x64 版已内置 FFmpeg 和 FFprobe，使用时只需这一个 EXE。
+
+### 按歌手归档与音频压缩
+
+首页与「偏好设置 → 曲库归档与音频优化」共用两个新开关，默认均关闭。先关闭「保存到源目录」，再选择独立的存储目录。新设置在下次整理时生效，已有曲库不会自动迁移。
+
+| 按歌手归档 | 每首歌创建独立子文件夹 | 路径示例 |
+| --- | --- | --- |
+| 关闭 | 关闭 | `曲库/周杰伦 - 晴天.mp3` |
+| 开启 | 关闭 | `曲库/周杰伦/周杰伦 - 晴天.mp3` |
+| 关闭 | 开启 | `曲库/周杰伦 - 晴天/周杰伦 - 晴天.mp3` |
+| 开启 | 开启 | `曲库/周杰伦/周杰伦 - 晴天/周杰伦 - 晴天.mp3` |
+
+合唱歌曲按第一位歌手归档，标签保留完整歌手信息。缺少歌手时使用「未知歌手」。歌曲、歌词、封面和 JSON 使用同一目录。仅开启歌手归档时仍沿用原先的移动或复制设置。
+
+**压缩为 MP3** 可选 128、192、256 和 320 kbps，默认 320 kbps。FLAC、ALAC 和 PCM WAV 会生成 MP3 副本。有损音频仅在码率高于目标时转码，其他歌曲保留原编码和扩展名。开启写入标签后，副本仍会更新歌曲信息。
+
+- 开启压缩会关闭原件和未匹配歌曲的移动操作，关闭压缩后如需移动请手动重新开启。源目录模式和压缩模式互斥，存储目录不能包含待压缩的原件。
+- 转码后先校验格式、码率、时长和解码结果，再替换目标音频。默认同名策略会跳过已有音频。如果下调码率后希望重新生成已有 MP3，请从原件整理并选择「覆盖」或「自动编号」。
+- 日志按成功归档的音频统计原件和副本的体积差异，不包含配套文件。原件仍占用磁盘空间。MP3 为有损格式，部分低码率无损源转码后体积可能增大。
+
+命令行同样读取 `config.yaml`，可以在对应分组里设置 `naming.artist_folder`、`organize.compress_audio` 和 `organize.bitrate_kbps`。
 
 ### 方式二：从源码运行
+
+从源码使用压缩功能时，需将包含 libmp3lame 的 FFmpeg 和 FFprobe 加入 PATH，或先在 Windows 上运行一次打包脚本。
 ```bash
 git clone https://github.com/RyanAndArthur/Music-Synth.git
 cd Music-Synth
@@ -45,7 +68,7 @@ python search_music.py
 build_exe.bat
 
 # 或命令行指定新版本号（自动更新 version.py 并打包）
-python build.py --version 1.1.1
+python build.py --version 1.1.2
 ```
 
 ### 自动发布到 GitHub Releases
@@ -73,7 +96,7 @@ Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Format-List Subject, Thumb
 
 ```powershell
 python build.py --sign "<证书指纹>"
-Get-AuthenticodeSignature .\dist\MusicLibrary_v1.1.1.exe | Format-List Status, SignerCertificate
+Get-AuthenticodeSignature .\dist\MusicLibrary_v1.1.2.exe | Format-List Status, SignerCertificate
 ```
 
 构建脚本使用 SHA-256 签名并请求 RFC 3161 时间戳，默认使用 DigiCert，支持 `--timestamp-url`。指定 `--sign` 后，签名或验证失败会返回非零退出码并保留 `dist` 中的旧文件。请先确认本次构建成功，再分发相应版本。
@@ -86,6 +109,8 @@ music-library-tool/
 ├── ui_theme.py         # 黑金主题与窗口图标
 ├── assets/MusicLibrary.ico  # 多尺寸 Windows 图标
 ├── organize_music.py   # 多源联网检索、递归扫描、标签写入与统一命名引擎
+├── audio_tools.py      # 音轨检测、MP3 转码与归档校验
+├── tools/build-audio.sh  # Windows 音频工具交叉编译脚本
 ├── search_music.py     # 命令行交互式曲库检索工具
 ├── db.py               # SQLite 索引读写与重建模块
 ├── app_config.py       # 便携式配置管理（兼容源码与 PyInstaller 打包）
@@ -95,6 +120,12 @@ music-library-tool/
 ├── config.yaml         # 默认配置文件
 └── requirements.txt    # Python 依赖列表
 ```
+
+## 内置音频工具
+
+Windows 版使用独立进程运行 [FFmpeg 8.1.4](https://ffmpeg.org/) 和 FFprobe（LGPL 2.1 或更高版本），MP3 编码使用 [LAME 3.100](https://lame.sourceforge.io/)（LGPL）。本项目使用精简构建配置，未修改这两个上游项目的源码。第三方组件沿用各自许可证。
+
+每个 Release 的 `audio-tools.zip` 包含本次打包所用程序、许可证、对应源码压缩包和构建脚本。首次本地打包会下载并核验 v1.1.2 工具包，离线环境可将它预先放到 `build/audio-tools.zip`。在 Linux 上安装 MinGW-w64、make、curl、xz 和 zip 后，运行 `bash tools/build-audio.sh` 可重新构建。在 Windows 上用 `python build.py --audio-tools 路径` 可指定自己构建的可信工具包。
 
 ## License
 

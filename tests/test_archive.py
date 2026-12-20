@@ -101,7 +101,7 @@ class ArchiveTests(unittest.TestCase):
         for codec, bitrate, should_encode in [
             ("flac", 80000, True), ("alac", 256000, True), ("pcm_s16le", 128000, True),
             ("mp3", 320000, True), ("mp3", 256000, False), ("aac", 192000, False),
-            ("opus", 120000, False), ("vorbis", 300000, True),
+            ("opus", 120000, False), ("vorbis", 300000, True), ("aac", 256011, False),
         ]:
             info = audio.AudioInfo(codec, 1, bitrate, 44100, 2, None)
             self.assertEqual(info.needs_mp3(256), should_encode)
@@ -159,7 +159,8 @@ class ArchiveTests(unittest.TestCase):
         try:
             self.assertEqual(rebuild_index_from_library(db, self.library), 2)
             paths = {Path(row[0]) for row in db.execute("SELECT audio_path FROM songs")}
-            self.assertEqual(paths, {dest, alt})
+            # Windows 临时目录可使用 8.3 短名，数据库保存完整路径。
+            self.assertEqual(paths, {dest.resolve(strict=True), alt.resolve(strict=True)})
         finally:
             db.close()
 
@@ -175,6 +176,18 @@ class ArchiveTests(unittest.TestCase):
                 outcome = self.batch(selected_files=[low])
             self.assertEqual(outcome["copied"], 1, self.messages)
             self.assertEqual((self.library / "甲" / "甲、乙 - 晴天.mp3").read_bytes(), low.read_bytes())
+
+    @unittest.skipUnless(audio.tools_ready() or os.getenv("CHECK_WINDOWS_EXE"), "需要 FFmpeg")
+    def test_broken_file_does_not_interrupt_batch(self):
+        self.cfg["organize"].update(compress_audio=True)
+        damaged = self.src.with_name("bad.flac")
+        damaged.write_bytes(b"not audio")
+        outcome = self.batch(selected_files=[damaged, self.src])
+        self.assertEqual(outcome["compression_errors"], 1, self.messages)
+        self.assertEqual(outcome["transcoded"], 1, self.messages)
+        self.assertEqual(damaged.read_bytes(), b"not audio")
+        self.assertEqual(len(list(self.library.rglob("*.mp3"))), 1)
+        self.assertEqual(len(list(self.library.rglob("*.json"))), 1)
 
     @unittest.skipUnless(os.getenv("CHECK_WINDOWS_EXE"), "需要 Windows EXE")
     def test_bundled_tools_without_path(self):

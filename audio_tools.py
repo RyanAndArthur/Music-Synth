@@ -66,7 +66,8 @@ class AudioInfo:
     def needs_mp3(self, target: int) -> bool:
         if self.codec in ("flac", "alac") or self.codec.startswith("pcm_"):
             return True
-        return self.bitrate > target * 1000
+        # AAC 等编码器报告的是平均值，标称 128 kbps 可能实测为 128011 bps。
+        return round(self.bitrate / 1000) > target
 
 
 def probe(path: Path) -> AudioInfo:

@@ -1427,7 +1427,7 @@ def run_organize_batch(
     bitrate = org_cfg.get("bitrate_kbps", DEFAULT_BITRATE)
     if compress and save_to_source_dir:
         raise ValueError("压缩只用于独立曲库副本，请先关闭「保存到源目录」")
-    if compress and bitrate not in BITRATES:
+    if compress and (not isinstance(bitrate, int) or bitrate not in BITRATES):
         raise ValueError("目标码率必须是 128、192、256 或 320 kbps")
     by_artist = not save_to_source_dir and bool(naming_cfg.get("artist_folder", False))
     verify_duration = bool(org_cfg.get("verify_duration", True))
@@ -1463,14 +1463,20 @@ def run_organize_batch(
     )
 
     total = len(files)
-    if compress and any(p.resolve().is_relative_to(library_dir.resolve()) for p in files):
-        raise ValueError("压缩时请将存储目录设在原件所在目录之外，避免覆盖原件")
+    if compress:
+        library_root = library_dir.resolve()
+        if any(p.resolve().is_relative_to(library_root) for p in files):
+            raise ValueError("压缩时存储目录不能包含原件，请选择独立目录")
     if total == 0:
         mode_hint = "（已开启递归扫描子目录）" if recursive_scan else "（仅扫描顶层目录）"
         emit("warn", f"输入目录中没有找到可处理的音频文件{mode_hint}：{input_dir}")
         if on_progress is not None:
             on_progress(0, 0, "")
-        return {"ok": 0, "skipped": 0, "missed": 0, "errors": 0, "stopped": False, "total": 0, "rows": []}
+        return {
+            "ok": 0, "skipped": 0, "missed": 0, "errors": 0, "stopped": False, "total": 0, "rows": [],
+            "artist_folders": 0, "transcoded": 0, "copied": 0, "compression_errors": 0,
+            "original_bytes": 0, "archive_bytes": 0,
+        }
 
     mode_desc = "含所有子文件夹" if recursive_scan else "仅顶层目录"
     if save_to_source_dir:
@@ -1726,6 +1732,7 @@ def run_organize_batch(
                 elif stop_event is None:
                     time.sleep(delay_sec)
     finally:
+        session.close()
         conn.close()
 
     emit("info", f"任务结束：成功入库 {ok_cnt} 首 | 跳过/已同步 {skip_cnt} 首 | 未命中/时长拦截 {miss_cnt} 首 | 异常 {err_cnt} 首")
