@@ -33,10 +33,10 @@ cd "$work/ffmpeg-8.1.4"
   --disable-autodetect --disable-debug --disable-doc --disable-network --disable-x86asm \
   --disable-avdevice --disable-ffplay --disable-everything --enable-w32threads \
   --enable-ffmpeg --enable-ffprobe --enable-protocol=file,pipe \
-  --enable-demuxer=mp3,flac,wav,mov,ogg,aac --enable-parser=mpegaudio,flac,aac,opus,vorbis \
-  --enable-decoder='mp3,mp3float,flac,alac,aac,vorbis,opus,pcm*,mjpeg,png' \
-  --enable-filter=aresample --enable-libmp3lame --enable-encoder=libmp3lame,pcm_s16le \
-  --enable-muxer=mp3,null
+  --enable-demuxer=mp3,flac,wav,mov,ogg,aac,ape,wv,aiff,asf --enable-parser=mpegaudio,flac,aac,opus,vorbis \
+  --enable-decoder='mp3,mp3float,flac,alac,aac,vorbis,opus,ape,wavpack,wmav1,wmav2,wmapro,wmalossless,wmavoice,pcm*,adpcm_ima_qt,mjpeg,png' \
+  --enable-filter=aresample,atrim,asetpts --enable-libmp3lame --enable-encoder=libmp3lame,flac,pcm_s16le \
+  --enable-muxer=mp3,flac,null
 make -j"$jobs" ffmpeg.exe ffprobe.exe
 cp ffmpeg.exe ffprobe.exe "$work/"
 cp COPYING.LGPLv2.1 "$work/FFmpeg-LGPL.txt"
