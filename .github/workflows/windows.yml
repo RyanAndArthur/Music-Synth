@@ -7,6 +7,7 @@ on:
     paths:
       - '**.py'
       - 'assets/**'
+      - 'tools/build-audio.sh'
       - 'requirements.txt'
       - 'build_exe.bat'
       - '.github/workflows/windows.yml'
@@ -15,7 +16,33 @@ permissions:
   contents: read
 
 jobs:
+  audio:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        id: tools
+        with:
+          path: build/audio-tools.zip
+          key: audio-win64-${{ hashFiles('tools/build-audio.sh') }}
+      - name: Compile audio-only FFmpeg and LAME
+        if: steps.tools.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-win32
+          bash tools/build-audio.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: audio-tools
+          path: build/audio-tools.zip
+          if-no-files-found: error
+          compression-level: 0
+
   windows:
+    needs: audio
     runs-on: windows-latest
     timeout-minutes: 12
     outputs:
@@ -61,6 +88,10 @@ jobs:
           if new != old:
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                   print(f"tag=v{new}", file=output)
+      - uses: actions/download-artifact@v7
+        with:
+          name: audio-tools
+          path: build
       - run: python -m pip install -r requirements.txt
       - run: python build.py
       - name: Check UI, signing flow and embedded icons
@@ -123,6 +154,10 @@ jobs:
         with:
           name: MusicLibrary-Windows-unsigned
           path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: audio-tools
+          path: dist
       - name: Publish the tested Windows EXE
         shell: bash
         env:
@@ -152,5 +187,5 @@ jobs:
             echo '此版本未进行代码签名，Windows 可能提示“未知发布者”。'
             printf '\nSHA-256  `%s`\n' "$(sha256sum "dist/$exe" | cut -d ' ' -f 1)"
           } > "$notes"
-          gh release create "$TAG" "dist/$exe" --target "$GITHUB_SHA" \
+          gh release create "$TAG" "dist/$exe" dist/audio-tools.zip --target "$GITHUB_SHA" \
             --title "MusicLibrary $TAG" --notes-file "$notes"
