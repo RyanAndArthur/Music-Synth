@@ -16,7 +16,7 @@
 ## 快速开始
 
 ### 方式一：直接使用绿色版 EXE（推荐）
-从 GitHub **Releases** 页面下载最新版的 `MusicLibrary_vX.Y.Z.exe`，放到任意目录直接双击运行即可（无需安装 Python）。
+从 [GitHub Releases](https://github.com/RyanAndArthur/Music-Synth/releases/latest) 下载最新版的 `MusicLibrary_vX.Y.Z.exe`，放到任意目录直接双击运行即可（无需安装 Python）。
 
 ### 方式二：从源码运行
 ```bash
@@ -38,17 +38,23 @@ python search_music.py
 
 ## 打包带版本号的 EXE
 
-版本号统一维护在 [version.py](version.py) 中的 `__version__`：
+版本号统一维护在 [version.py](version.py) 中的 `__version__`。
 
 ```bash
-# 按 version.py 当前版本号打包 -> 输出 dist/MusicLibrary_v1.1.0.exe
+# 按 version.py 当前版本号打包，输出到 dist 目录
 build_exe.bat
 
 # 或命令行指定新版本号（自动更新 version.py 并打包）
-python build.py --version 1.1.0
+python build.py --version 1.1.1
 ```
 
----
+### 自动发布到 GitHub Releases
+
+将 `version.py` 的 `__version__` 改为新的版本号（例如 `1.1.2`），随代码一起推送或合并到 `main`。如需更新说明，可在同一次推送中加入 `releases/v1.1.2.md`。
+
+[Windows EXE 工作流](https://github.com/RyanAndArthur/Music-Synth/actions/workflows/windows.yml) 比较整次推送前后的版本号。版本变化后，工作流会在 Windows 上打包、测试并启动 EXE。检查通过后，自动为该提交创建 `v1.1.2` 标签和 Release，上传已测试的 `MusicLibrary_v1.1.2.exe`，并在发布说明中提供 SHA-256 校验值。
+
+版本号未变化或手动运行工作流时只构建和测试。已有版本不会被覆盖。如果发布时遇到临时错误，可在对应的 Actions 运行记录中重试失败的任务。
 
 ### Windows 图标与可选代码签名
 
@@ -67,7 +73,7 @@ Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Format-List Subject, Thumb
 
 ```powershell
 python build.py --sign "<证书指纹>"
-Get-AuthenticodeSignature .\dist\MusicLibrary_v1.1.0.exe | Format-List Status, SignerCertificate
+Get-AuthenticodeSignature .\dist\MusicLibrary_v1.1.1.exe | Format-List Status, SignerCertificate
 ```
 
 构建脚本使用 SHA-256 签名并请求 RFC 3161 时间戳，默认使用 DigiCert，支持 `--timestamp-url`。指定 `--sign` 后，签名或验证失败会返回非零退出码并保留 `dist` 中的旧文件。请先确认本次构建成功，再分发相应版本。
