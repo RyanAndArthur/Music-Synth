@@ -1,7 +1,9 @@
 """
-SQLite 本地曲库索引模块
-支持按歌名、歌手、风格（精确/模糊）、综合关键词（含歌词）毫秒级检索，
-并支持基于 library/ 下的 info.json 一键重建索引。
+SQLite 本地曲库索引模块 (v1.0.1+)
+- 以 audio_path（规范化路径）作为唯一键，彻底解决平铺模式下同曲多格式（如 .mp3 + .flac）互相覆盖的问题
+- 自动平滑迁移 v1.0.0 旧版表结构（unified_name UNIQUE -> audio_path UNIQUE），不丢任何已有数据
+- 支持按歌名、歌手、风格、综合关键词（含歌词）安全转义检索
+- 重建索引同时支持 <歌名>.json / info.json，并在缺失 JSON 时自动回退读取音频文件内嵌标签与同名 .lrc 入库
 """
 
 from __future__ import annotations
@@ -12,10 +14,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+AUDIO_EXTS = {".mp3", ".flac", ".wav", ".m4a", ".ogg", ".opus"}
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS songs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    unified_name TEXT NOT NULL UNIQUE,
+    unified_name TEXT NOT NULL,
     title TEXT NOT NULL,
     artist TEXT NOT NULL,
     album TEXT DEFAULT '',
@@ -29,9 +33,9 @@ CREATE TABLE IF NOT EXISTS songs (
     has_lrc INTEGER DEFAULT 0,
     has_cover INTEGER DEFAULT 0,
     folder_path TEXT NOT NULL,
-    audio_path TEXT NOT NULL,
+    audio_path TEXT NOT NULL UNIQUE,
     lrc_path TEXT DEFAULT '',
-    info_path TEXT NOT NULL,
+    info_path TEXT DEFAULT '',
     plain_lyrics TEXT DEFAULT '',
     added_at TEXT NOT NULL
 );
@@ -39,32 +43,122 @@ CREATE TABLE IF NOT EXISTS songs (
 CREATE INDEX IF NOT EXISTS idx_songs_title ON songs(title);
 CREATE INDEX IF NOT EXISTS idx_songs_artist ON songs(artist);
 CREATE INDEX IF NOT EXISTS idx_songs_styles ON songs(styles_text);
+CREATE INDEX IF NOT EXISTS idx_songs_unified ON songs(unified_name);
 """
+
+
+def normalize_storage_path(p: str | Path) -> str:
+    """规范化文件路径字符串，确保 Windows 下大小写与斜杠一致，避免同一文件重复入库。"""
+    raw = str(p).strip()
+    if not raw:
+        return ""
+    try:
+        resolved = Path(raw).resolve()
+    except Exception:
+        resolved = Path(raw)
+    return str(resolved)
+
+
+def _migrate_v100_if_needed(conn: sqlite3.Connection) -> None:
+    """检测 v1.0.0 旧表（unified_name UNIQUE 且 audio_path 非 UNIQUE），自动平滑迁移。"""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='songs'"
+    ).fetchone()
+    if not row or not row[0]:
+        return
+    table_sql = row[0].upper()
+    # 旧版特征：UNIFIED_NAME TEXT NOT NULL UNIQUE
+    if "UNIFIED_NAME TEXT NOT NULL UNIQUE" not in table_sql:
+        return
+
+    old_rows = [dict(r) for r in conn.execute("SELECT * FROM songs").fetchall()]
+    with conn:
+        conn.execute("DROP INDEX IF EXISTS idx_songs_title")
+        conn.execute("DROP INDEX IF EXISTS idx_songs_artist")
+        conn.execute("DROP INDEX IF EXISTS idx_songs_styles")
+        conn.execute("DROP INDEX IF EXISTS idx_songs_unified")
+        conn.execute("ALTER TABLE songs RENAME TO songs_v100_bak")
+        conn.executescript(SCHEMA_SQL)
+
+        seen_audio: set[str] = set()
+        for r in old_rows:
+            norm_audio = normalize_storage_path(r.get("audio_path", "")) or r.get("unified_name", "")
+            key_lower = norm_audio.lower()
+            if key_lower in seen_audio:
+                continue
+            seen_audio.add(key_lower)
+            conn.execute(
+                """
+                INSERT INTO songs (
+                    unified_name, title, artist, album, styles, styles_text,
+                    language, release_year, duration_ms, source, lyric_source,
+                    has_lrc, has_cover, folder_path, audio_path, lrc_path,
+                    info_path, plain_lyrics, added_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    r.get("unified_name", ""),
+                    r.get("title", ""),
+                    r.get("artist", ""),
+                    r.get("album", ""),
+                    r.get("styles", "[]"),
+                    r.get("styles_text", ""),
+                    r.get("language", ""),
+                    r.get("release_year", ""),
+                    int(r.get("duration_ms") or 0),
+                    r.get("source", ""),
+                    r.get("lyric_source", ""),
+                    int(r.get("has_lrc") or 0),
+                    int(r.get("has_cover") or 0),
+                    r.get("folder_path", ""),
+                    norm_audio,
+                    r.get("lrc_path", ""),
+                    r.get("info_path", ""),
+                    r.get("plain_lyrics", ""),
+                    r.get("added_at") or datetime.now().isoformat(timespec="seconds"),
+                ),
+            )
+        conn.execute("DROP TABLE songs_v100_bak")
 
 
 def connect_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
+    _migrate_v100_if_needed(conn)
     conn.executescript(SCHEMA_SQL)
     return conn
 
 
-def upsert_song(conn: sqlite3.Connection, record: dict[str, Any]) -> None:
-    styles = record.get("styles") or []
+def _dedup_styles(styles: Any) -> list[str]:
     if isinstance(styles, str):
-        styles = [s.strip() for s in styles.split(",") if s.strip()]
-    # 去重保序
+        styles = [s.strip() for s in styles.replace("，", ",").replace("/", ",").split(",") if s.strip()]
     seen: set[str] = set()
-    clean_styles: list[str] = []
-    for s in styles:
+    clean: list[str] = []
+    for s in (styles or []):
         s_clean = str(s).strip()
         if s_clean and s_clean not in seen:
             seen.add(s_clean)
-            clean_styles.append(s_clean)
+            clean.append(s_clean)
+    return clean
 
+
+def upsert_song(conn: sqlite3.Connection, record: dict[str, Any], commit: bool = True) -> None:
+    clean_styles = _dedup_styles(record.get("styles"))
     styles_json = json.dumps(clean_styles, ensure_ascii=False)
     styles_text = " / ".join(clean_styles)
+
+    norm_audio = normalize_storage_path(record.get("audio_path", ""))
+    if not norm_audio:
+        raise ValueError("audio_path 不能为空")
+
+    # Windows 大小写不敏感：检查是否已有仅大小写不同的同路径记录
+    existing = conn.execute(
+        "SELECT id, audio_path FROM songs WHERE LOWER(audio_path) = LOWER(?)",
+        (norm_audio,),
+    ).fetchone()
+    if existing and existing["audio_path"] != norm_audio:
+        conn.execute("UPDATE songs SET audio_path = ? WHERE id = ?", (norm_audio, existing["id"]))
 
     conn.execute(
         """
@@ -79,7 +173,8 @@ def upsert_song(conn: sqlite3.Connection, record: dict[str, Any]) -> None:
             :has_lrc, :has_cover, :folder_path, :audio_path, :lrc_path,
             :info_path, :plain_lyrics, :added_at
         )
-        ON CONFLICT(unified_name) DO UPDATE SET
+        ON CONFLICT(audio_path) DO UPDATE SET
+            unified_name = excluded.unified_name,
             title = excluded.title,
             artist = excluded.artist,
             album = excluded.album,
@@ -93,14 +188,13 @@ def upsert_song(conn: sqlite3.Connection, record: dict[str, Any]) -> None:
             has_lrc = excluded.has_lrc,
             has_cover = excluded.has_cover,
             folder_path = excluded.folder_path,
-            audio_path = excluded.audio_path,
             lrc_path = excluded.lrc_path,
             info_path = excluded.info_path,
             plain_lyrics = excluded.plain_lyrics,
             added_at = excluded.added_at
         """,
         {
-            "unified_name": record["unified_name"],
+            "unified_name": record.get("unified_name") or Path(norm_audio).stem,
             "title": record.get("title", ""),
             "artist": record.get("artist", ""),
             "album": record.get("album", ""),
@@ -113,15 +207,21 @@ def upsert_song(conn: sqlite3.Connection, record: dict[str, Any]) -> None:
             "lyric_source": record.get("lyric_source", ""),
             "has_lrc": 1 if record.get("has_lrc") else 0,
             "has_cover": 1 if record.get("has_cover") else 0,
-            "folder_path": record.get("folder_path", ""),
-            "audio_path": record.get("audio_path", ""),
-            "lrc_path": record.get("lrc_path", ""),
-            "info_path": record.get("info_path", ""),
+            "folder_path": normalize_storage_path(record.get("folder_path", "")) or str(Path(norm_audio).parent),
+            "audio_path": norm_audio,
+            "lrc_path": normalize_storage_path(record.get("lrc_path", "")) if record.get("lrc_path") else "",
+            "info_path": normalize_storage_path(record.get("info_path", "")) if record.get("info_path") else "",
             "plain_lyrics": record.get("plain_lyrics", ""),
             "added_at": record.get("added_at") or datetime.now().isoformat(timespec="seconds"),
         },
     )
-    conn.commit()
+    if commit:
+        conn.commit()
+
+
+def _escape_like(term: str) -> str:
+    s = term.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{s}%"
 
 
 def search_songs(
@@ -135,25 +235,28 @@ def search_songs(
     clauses: list[str] = []
     params: list[Any] = []
 
-    if title:
-        clauses.append("title LIKE ?")
-        params.append(f"%{title.strip()}%")
-    if artist:
-        clauses.append("artist LIKE ?")
-        params.append(f"%{artist.strip()}%")
-    if style:
-        clauses.append("(styles_text LIKE ? OR language LIKE ?)")
-        params.extend([f"%{style.strip()}%", f"%{style.strip()}%"])
-    if keyword:
-        kw = f"%{keyword.strip()}%"
+    if title.strip():
+        clauses.append("title LIKE ? ESCAPE '\\'")
+        params.append(_escape_like(title))
+    if artist.strip():
+        clauses.append("artist LIKE ? ESCAPE '\\'")
+        params.append(_escape_like(artist))
+    if style.strip():
+        clauses.append("(styles_text LIKE ? ESCAPE '\\' OR language LIKE ? ESCAPE '\\')")
+        pat = _escape_like(style)
+        params.extend([pat, pat])
+    if keyword.strip():
+        kw = _escape_like(keyword)
         if include_lyrics:
             clauses.append(
-                "(title LIKE ? OR artist LIKE ? OR album LIKE ? OR styles_text LIKE ? OR language LIKE ? OR plain_lyrics LIKE ?)"
+                "(title LIKE ? ESCAPE '\\' OR artist LIKE ? ESCAPE '\\' OR album LIKE ? ESCAPE '\\' "
+                "OR styles_text LIKE ? ESCAPE '\\' OR language LIKE ? ESCAPE '\\' OR plain_lyrics LIKE ? ESCAPE '\\')"
             )
             params.extend([kw, kw, kw, kw, kw, kw])
         else:
             clauses.append(
-                "(title LIKE ? OR artist LIKE ? OR album LIKE ? OR styles_text LIKE ? OR language LIKE ?)"
+                "(title LIKE ? ESCAPE '\\' OR artist LIKE ? ESCAPE '\\' OR album LIKE ? ESCAPE '\\' "
+                "OR styles_text LIKE ? ESCAPE '\\' OR language LIKE ? ESCAPE '\\')"
             )
             params.extend([kw, kw, kw, kw, kw])
 
@@ -183,19 +286,62 @@ def list_all_artists(conn: sqlite3.Connection) -> list[tuple[str, int]]:
     return [(r["artist"], r["cnt"]) for r in rows]
 
 
+def _write_styles_to_audio_tag(audio_path: Path, clean_styles: list[str]) -> None:
+    if not audio_path.is_file():
+        return
+    ext = audio_path.suffix.lower()
+    try:
+        if ext == ".mp3":
+            from mutagen.id3 import ID3, TCON, error as id3_error
+
+            try:
+                tags = ID3(audio_path)
+            except id3_error:
+                tags = ID3()
+            tags.delall("TCON")
+            if clean_styles:
+                tags.add(TCON(encoding=3, text=clean_styles))
+            tags.save(audio_path)
+        elif ext == ".flac":
+            from mutagen.flac import FLAC
+
+            fl = FLAC(audio_path)
+            if clean_styles:
+                fl["genre"] = clean_styles
+            elif "genre" in fl:
+                del fl["genre"]
+            fl.save()
+        elif ext == ".m4a":
+            from mutagen.mp4 import MP4
+
+            mp4 = MP4(audio_path)
+            if mp4.tags is None:
+                mp4.add_tags()
+            if clean_styles:
+                mp4.tags["\xa9gen"] = [" / ".join(clean_styles)]
+            elif "\xa9gen" in mp4.tags:
+                del mp4.tags["\xa9gen"]
+            mp4.save()
+        elif ext in (".ogg", ".opus"):
+            import mutagen
+
+            ogg = mutagen.File(audio_path)
+            if ogg is not None:
+                if clean_styles:
+                    ogg["genre"] = clean_styles
+                elif "genre" in ogg:
+                    del ogg["genre"]
+                ogg.save()
+    except Exception:
+        pass
+
+
 def update_song_styles(conn: sqlite3.Connection, song_id: int, new_styles: list[str]) -> bool:
     row = conn.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
     if not row:
         return False
 
-    clean: list[str] = []
-    seen: set[str] = set()
-    for s in new_styles:
-        s2 = s.strip()
-        if s2 and s2 not in seen:
-            seen.add(s2)
-            clean.append(s2)
-
+    clean = _dedup_styles(new_styles)
     styles_json = json.dumps(clean, ensure_ascii=False)
     styles_text = " / ".join(clean)
     conn.execute(
@@ -204,9 +350,10 @@ def update_song_styles(conn: sqlite3.Connection, song_id: int, new_styles: list[
     )
     conn.commit()
 
-    # 同步写回对应的 info.json（确保下次重建索引不丢失手动修改的风格）
-    info_path = Path(row["info_path"])
-    if info_path.is_file():
+    # 同步写回对应的 JSON 文件（若不存在且音频存在，也可补写）
+    info_raw = row["info_path"] or ""
+    info_path = Path(info_raw) if info_raw else None
+    if info_path and info_path.is_file():
         try:
             data = json.loads(info_path.read_text(encoding="utf-8"))
             data["styles"] = clean
@@ -215,35 +362,140 @@ def update_song_styles(conn: sqlite3.Connection, song_id: int, new_styles: list[
         except Exception:
             pass
 
-    # 若音频是 MP3，也同步更新 ID3 TCON (流派/风格)
+    # 同步更新音频文件内嵌流派标签（支持 MP3 / FLAC / M4A / OGG / OPUS）
     audio_path = Path(row["audio_path"])
-    if audio_path.is_file() and audio_path.suffix.lower() == ".mp3":
-        try:
-            from mutagen.id3 import ID3, TCON, error as id3_error
-
-            try:
-                tags = ID3(audio_path)
-            except id3_error:
-                tags = ID3()
-            tags.delall("TCON")
-            if clean:
-                tags.add(TCON(encoding=3, text=clean))
-            tags.save(audio_path)
-        except Exception:
-            pass
-
+    _write_styles_to_audio_tag(audio_path, clean)
     return True
 
 
-def rebuild_index_from_library(conn: sqlite3.Connection, library_dir: Path) -> int:
-    """扫描 library/ 下所有歌曲信息 JSON（同时兼容新版 <歌名>.json 与旧版 info.json），重建 SQLite 索引。"""
-    conn.execute("DELETE FROM songs")
-    conn.commit()
+def remove_missing_songs(conn: sqlite3.Connection) -> int:
+    """清理数据库中音频文件已被移走或删除的失效记录，返回清理条数。"""
+    rows = conn.execute("SELECT id, audio_path FROM songs").fetchall()
+    stale_ids = [r["id"] for r in rows if not Path(r["audio_path"]).is_file()]
+    if not stale_ids:
+        return 0
+    with conn:
+        conn.executemany("DELETE FROM songs WHERE id = ?", [(i,) for i in stale_ids])
+    return len(stale_ids)
 
+
+def _extract_record_from_audio_only(audio_file: Path) -> dict[str, Any]:
+    """当目录中仅有音频文件（无配套 .json）时，从音频内嵌标签与文件名兜底提取索引信息。"""
+    title = ""
+    artist = ""
+    album = ""
+    year = ""
+    styles: list[str] = []
+    duration_ms = 0
+    has_cover = False
+    plain_lyrics = ""
+
+    try:
+        import mutagen
+
+        easy = mutagen.File(audio_file, easy=True)
+        if easy is not None:
+            if getattr(easy, "info", None) and getattr(easy.info, "length", 0):
+                duration_ms = int(easy.info.length * 1000)
+            tags = easy.tags or {}
+
+            def _first(key: str) -> str:
+                v = tags.get(key)
+                if isinstance(v, list) and v:
+                    return str(v[0]).strip()
+                return str(v).strip() if v else ""
+
+            title = _first("title")
+            artist = _first("artist")
+            album = _first("album")
+            raw_date = _first("date")
+            if len(raw_date) >= 4 and raw_date[:4].isdigit():
+                year = raw_date[:4]
+            raw_genres = tags.get("genre") or []
+            if isinstance(raw_genres, str):
+                raw_genres = [raw_genres]
+            for g in raw_genres:
+                styles.extend(_dedup_styles(str(g)))
+
+        raw_audio = mutagen.File(audio_file)
+        if raw_audio is not None and raw_audio.tags is not None:
+            ext = audio_file.suffix.lower()
+            if ext == ".mp3":
+                has_cover = bool(raw_audio.tags.getall("APIC"))
+                uslts = raw_audio.tags.getall("USLT")
+                if uslts and uslts[0].text:
+                    plain_lyrics = str(uslts[0].text)
+            elif ext == ".flac":
+                has_cover = bool(getattr(raw_audio, "pictures", None))
+                if "lyrics" in raw_audio and raw_audio["lyrics"]:
+                    plain_lyrics = str(raw_audio["lyrics"][0])
+            elif ext == ".m4a":
+                has_cover = bool(raw_audio.tags.get("covr"))
+                if "\xa9lyr" in raw_audio.tags and raw_audio.tags["\xa9lyr"]:
+                    plain_lyrics = str(raw_audio.tags["\xa9lyr"][0])
+    except Exception:
+        pass
+
+    # 若内嵌标签无标题/歌手，回退从文件名拆分（默认 歌手 - 歌名）
+    stem = audio_file.stem
+    if not title and not artist:
+        if " - " in stem:
+            p1, p2 = [x.strip() for x in stem.split(" - ", 1)]
+            artist, title = p1, p2
+        else:
+            title = stem
+            artist = "未知歌手"
+    elif not title:
+        title = stem
+    elif not artist:
+        artist = "未知歌手"
+
+    folder = audio_file.parent
+    lrc_cand = audio_file.with_suffix(".lrc")
+    has_lrc = lrc_cand.is_file()
+    if has_lrc and not plain_lyrics:
+        try:
+            plain_lyrics = lrc_cand.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+    return {
+        "unified_name": stem,
+        "title": title,
+        "artist": artist,
+        "album": album,
+        "styles": styles,
+        "language": "",
+        "release_year": year,
+        "duration_ms": duration_ms,
+        "source": "LocalTag",
+        "lyric_source": "LocalLRC" if has_lrc else "",
+        "has_lrc": has_lrc,
+        "has_cover": has_cover,
+        "folder_path": str(folder),
+        "audio_path": str(audio_file.resolve()),
+        "lrc_path": str(lrc_cand.resolve()) if has_lrc else "",
+        "info_path": "",
+        "plain_lyrics": plain_lyrics,
+        "added_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+def rebuild_index_from_library(conn: sqlite3.Connection, library_dir: Path) -> int:
+    """
+    事务安全地扫描 library/ 重建 SQLite 索引：
+    1. 优先读取所有歌曲配套 JSON（兼容 <歌名>.json 与旧版 info.json）；
+    2. 对没有配套 JSON 的音频文件，自动回退读取内嵌标签与同名 .lrc 入库，绝不丢歌。
+    """
     if not library_dir.is_dir():
+        with conn:
+            conn.execute("DELETE FROM songs")
         return 0
 
-    count = 0
+    records_to_insert: list[dict[str, Any]] = []
+    indexed_audio_lower: set[str] = set()
+
+    # Pass 1: 从配套 JSON 恢复完整元数据
     for info_file in sorted(library_dir.rglob("*.json")):
         if info_file.name.startswith("."):
             continue
@@ -255,16 +507,36 @@ def rebuild_index_from_library(conn: sqlite3.Connection, library_dir: Path) -> i
                 continue
             if "audio_file" not in data and "unified_name" not in data:
                 continue
+
             folder = info_file.parent
             audio_file = data.get("audio_file", "")
             audio_path = (folder / audio_file) if audio_file else Path(data.get("audio_path", ""))
-            lrc_file = data.get("lrc_file", "")
-            lrc_path = (folder / lrc_file) if lrc_file else Path("")
 
-            upsert_song(
-                conn,
+            # 若记录的音频名不存在，尝试在同目录找同名音频
+            if not audio_path.is_file():
+                uname = data.get("unified_name") or info_file.stem
+                found_alt = None
+                for ext in AUDIO_EXTS:
+                    cand = folder / f"{uname}{ext}"
+                    if cand.is_file():
+                        found_alt = cand
+                        break
+                if found_alt is None:
+                    continue
+                audio_path = found_alt
+
+            norm_audio = normalize_storage_path(audio_path)
+            if norm_audio.lower() in indexed_audio_lower:
+                continue
+            indexed_audio_lower.add(norm_audio.lower())
+
+            lrc_file = data.get("lrc_file", "")
+            lrc_path = (folder / lrc_file) if lrc_file else audio_path.with_suffix(".lrc")
+            has_lrc = lrc_path.is_file()
+
+            records_to_insert.append(
                 {
-                    "unified_name": data.get("unified_name") or info_file.stem,
+                    "unified_name": data.get("unified_name") or audio_path.stem,
                     "title": data.get("title", ""),
                     "artist": data.get("artist", ""),
                     "album": data.get("album", ""),
@@ -274,18 +546,33 @@ def rebuild_index_from_library(conn: sqlite3.Connection, library_dir: Path) -> i
                     "duration_ms": data.get("duration_ms", 0),
                     "source": data.get("source", ""),
                     "lyric_source": data.get("lyric_source", ""),
-                    "has_lrc": bool(lrc_file and lrc_path.is_file()),
+                    "has_lrc": has_lrc,
                     "has_cover": bool(data.get("has_cover_embedded")),
-                    "folder_path": str(folder),
-                    "audio_path": str(audio_path),
-                    "lrc_path": str(lrc_path) if (lrc_file and lrc_path.is_file()) else "",
-                    "info_path": str(info_file),
+                    "folder_path": str(folder.resolve()),
+                    "audio_path": norm_audio,
+                    "lrc_path": str(lrc_path.resolve()) if has_lrc else "",
+                    "info_path": str(info_file.resolve()),
                     "plain_lyrics": data.get("plain_lyrics", ""),
                     "added_at": data.get("updated_at") or datetime.now().isoformat(timespec="seconds"),
-                },
+                }
             )
-            count += 1
         except Exception:
             continue
 
-    return count
+    # Pass 2: 兜底扫描目录中无配套 JSON 的音频文件
+    for p in sorted(library_dir.rglob("*")):
+        if not p.is_file() or p.name.startswith(".") or p.suffix.lower() not in AUDIO_EXTS:
+            continue
+        norm_audio = normalize_storage_path(p)
+        if norm_audio.lower() in indexed_audio_lower:
+            continue
+        indexed_audio_lower.add(norm_audio.lower())
+        records_to_insert.append(_extract_record_from_audio_only(p))
+
+    # 单一事务原子替换：即便中途出错也不会把原表清空成 0
+    with conn:
+        conn.execute("DELETE FROM songs")
+        for rec in records_to_insert:
+            upsert_song(conn, rec, commit=False)
+
+    return len(records_to_insert)

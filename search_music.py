@@ -33,15 +33,13 @@ BASE_DIR = Path(__file__).resolve().parent
 
 
 def load_paths(config_path: Path) -> tuple[Path, Path]:
-    cfg = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    from app_config import get_app_dir, load_or_init_config, resolve_app_path
+
+    app_dir = get_app_dir()
+    cfg, _ = load_or_init_config(config_path if config_path.is_file() else (app_dir / "config.yaml"))
     paths = cfg.get("paths") or {}
-
-    def resolve(raw: str) -> Path:
-        p = Path(raw)
-        return p if p.is_absolute() else (BASE_DIR / p)
-
-    db_path = resolve(paths.get("database", "library.db"))
-    lib_path = resolve(paths.get("library", "library"))
+    db_path = resolve_app_path(paths.get("database", "library.db"), app_dir)
+    lib_path = resolve_app_path(paths.get("library", "library"), app_dir)
     return db_path, lib_path
 
 
@@ -138,7 +136,7 @@ def post_result_actions(rows: list[dict[str, Any]], conn: Any) -> None:
                 new_tags = [x for x in raw_tags.replace("，", ",").replace("/", ",").replace(" ", ",").split(",") if x.strip()]
                 if update_song_styles(conn, int(song["id"]), new_tags):
                     song["styles_text"] = " / ".join(new_tags)
-                    console.print(f"[green]风格已更新并同步写入 info.json 与音频标签:[/green] {song['styles_text']}")
+                    console.print(f"[green]风格已更新并同步写入 JSON 与音频标签:[/green] {song['styles_text']}")
         else:
             console.print("[yellow]未知指令，可用 p / o / l / t，或直接回车返回。[/yellow]")
 
