@@ -1,0 +1,34 @@
+# ==============================================================================
+# MusicLibrary 音乐曲库整理与检索默认配置
+# 支持相对路径（相对程序所在目录）或任意绝对路径（如 D:/MusicLibrary/input）
+# ==============================================================================
+
+paths:
+  input: "input"          # 待整理的散乱歌曲目录
+  library: "library"      # 整理后按统一命名归档的曲库目录
+  unmatched: "unmatched"  # 未命中音源的原文件目录
+  database: "library.db"  # SQLite 本地高速检索索引
+
+naming:
+  # 统一命名模板，支持占位符：{artist}（歌手）、{title}（歌名）、{album}（专辑）、{year}（年份）
+  pattern: "{artist} - {title}"
+  per_song_folder: true   # true: 每首歌单独建子文件夹
+
+organize:
+  supported_extensions:
+    - ".mp3"
+    - ".flac"
+    - ".wav"
+    - ".m4a"
+    - ".ogg"
+    - ".opus"
+  recursive_scan: true    # true: 递归扫描 input 下所有层级子文件夹中的歌曲
+  move_source: true       # true: 入库后移动原文件；false: 复制保留原文件
+  move_unmatched: true    # 未命中时移动到 unmatched/
+  conflict_policy: "skip" # 同名冲突策略：skip（跳过）/ overwrite（覆盖）/ rename（追加时间戳）
+  request_delay_sec: 0.35 # 联网检索间隔秒数
+  write_audio_tags: true  # 自动写入 MP3/FLAC 标签（歌名/歌手/专辑/风格/年份/封面/内嵌歌词）
+  save_cover_file: false  # true: 额外保存一份同名封面图片 (<歌名>.jpg)
+
+ui:
+  appearance_mode: "Dark"

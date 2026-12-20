@@ -1,0 +1,33 @@
+# Python & Virtualenv
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# PyInstaller build artifacts & binaries (attach versioned .exe to GitHub Releases instead)
+build/
+dist/
+*.spec
+*.exe
+
+# Local runtime music data & SQLite DB
+input/
+library/
+unmatched/
+*.db
+*.db-journal
+*.mp3
+*.flac
+*.wav
+*.m4a
+*.ogg
+*.opus
+*.lrc
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
