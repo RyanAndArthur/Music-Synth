@@ -13,6 +13,7 @@ naming:
   # 统一命名模板，支持占位符：{artist}（歌手）、{title}（歌名）、{album}（专辑）、{year}（年份）
   pattern: "{artist} - {title}"
   per_song_folder: true   # true: 每首歌单独建子文件夹
+  artist_folder: false    # 按第一位歌手归档，可与每首歌独立建目录叠加
 
 organize:
   supported_extensions:
@@ -23,6 +24,8 @@ organize:
     - ".ogg"
     - ".opus"
   recursive_scan: true    # true: 递归扫描 input 下所有层级子文件夹中的歌曲
+  compress_audio: false   # 仅归档副本转为 MP3，原件和未匹配文件均保留在原位
+  bitrate_kbps: 320       # 可选 128、192、256、320，低于或等于目标的有损音频免转码
   save_to_source_dir: false # true: 直接在每首歌原所在文件夹重命名并保存 .lrc/.json/.jpg（无需配置 library 目录）
   verify_duration: true   # true: 匹配歌曲与歌词时校验音频时长，防止剪辑版/Live版/同名异曲错配歌词
   max_duration_diff_sec: 10.0 # 允许的最大时长误差秒数（默认 10 秒）

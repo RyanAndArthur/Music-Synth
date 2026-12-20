@@ -12,6 +12,8 @@ from typing import Any
 
 import yaml
 
+from audio_tools import DEFAULT_BITRATE
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "paths": {
         "input": "input",
@@ -22,11 +24,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "naming": {
         "pattern": "{artist} - {title}",
         "per_song_folder": True,
+        "artist_folder": False,
     },
     "organize": {
         "supported_extensions": [".mp3", ".flac", ".wav", ".m4a", ".ogg", ".opus"],
         "recursive_scan": True,
         "save_to_source_dir": False,
+        "compress_audio": False,
+        "bitrate_kbps": DEFAULT_BITRATE,
         "verify_duration": True,
         "max_duration_diff_sec": 10.0,
         "move_source": True,

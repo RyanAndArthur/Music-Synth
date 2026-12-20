@@ -34,6 +34,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from audio_tools import ArchiveCopy, AudioError, BITRATES, DEFAULT_BITRATE, probe
 from db import connect_db, rebuild_index_from_library, upsert_song
 
 console = Console()
@@ -115,6 +116,7 @@ class SongMetadata:
     lyric_source: str = ""
     source_id: str = ""
     match_score: float = 0.0
+    primary_artist: str = ""
 
 
 @dataclasses.dataclass
@@ -158,8 +160,10 @@ def similarity(a: str, b: str) -> float:
 def sanitize_filename(name: str) -> str:
     """将歌名/歌手转换为 Windows 安全文件名（多位歌手斜杠替换为顿号）。"""
     s = name.replace("/", "、").replace("\\", "、")
-    s = INVALID_WIN_CHARS_RE.sub(" ", s)
+    s = INVALID_WIN_CHARS_RE.sub(" ", re.sub(r"[\x00-\x1f]", " ", s))
     s = re.sub(r"\s+", " ", s).strip(" .")
+    if re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:\.|$)", s, re.I):
+        s = "_" + s
     return s or "Unknown"
 
 
@@ -523,6 +527,7 @@ def search_netease(
         SongMetadata(
             title=title,
             artist=artists,
+            primary_artist=next((a["name"] for a in s.get("artists") or [] if a.get("name")), ""),
             album=album,
             release_year=release_year,
             duration_ms=duration_ms,
@@ -1159,6 +1164,24 @@ def format_unified_name(pattern: str, meta: SongMetadata) -> str:
     return sanitize_filename(rendered)
 
 
+def artist_directory(meta: SongMetadata) -> str:
+    """优先使用音源的结构化歌手列表，合唱分隔符不影响标签。"""
+    artist = meta.primary_artist.strip()
+    if not artist:
+        artist = re.split(r"[/、&＆;；，,]|\s+(?:feat\.?|ft\.?)\s+", meta.artist or "", maxsplit=1, flags=re.I)[0]
+    name = sanitize_filename(artist)
+    return "未知歌手" if name.casefold() in ("unknown", "unknown artist", "未知") else name
+
+
+def archive_path(root: Path, meta: SongMetadata, name: str, suffix: str,
+                 by_artist: bool, per_song: bool) -> Path:
+    if by_artist:
+        root /= artist_directory(meta)
+    if per_song:
+        root /= name
+    return root / f"{name}{suffix}"
+
+
 def safe_move(src: Path, dest_dir: Path) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     target = dest_dir / src.name
@@ -1276,6 +1299,7 @@ def _write_sidecars_and_upsert(
     write_tags: bool,
     save_cover_file: bool,
     only_fill_missing: bool = False,
+    archive_copy: ArchiveCopy | None = None,
 ) -> tuple[bool, Path, Path]:
     """统一执行：封面下载、音频写标签、写出 .lrc、写出 .json、写出可选 .jpg 以及 SQLite upsert_song 入库。"""
     lrc_path = song_folder / f"{unified_name}.lrc"
@@ -1285,7 +1309,11 @@ def _write_sidecars_and_upsert(
     need_cover = (not only_fill_missing) or (save_cover_file and not has_existing_cover_file)
     cover_data = download_cover_bytes(meta.cover_url, session) if (meta.cover_url and need_cover) else None
 
-    if write_tags and not only_fill_missing:
+    if archive_copy is not None:
+        with archive_copy.stage(dest_audio) as staged:
+            if write_tags and not write_audio_tags(staged, meta, cover_data):
+                raise AudioError("无法写入归档副本的音频标签")
+    elif write_tags and not only_fill_missing:
         write_audio_tags(dest_audio, meta, cover_data)
 
     cover_saved_name = ""
@@ -1311,7 +1339,8 @@ def _write_sidecars_and_upsert(
             has_lrc = True
 
     now_str = datetime.now().isoformat(timespec="seconds")
-    has_embedded_cover = cover_data is not None or bool(cover_saved_name)
+    has_embedded_cover = (cover_data is not None or bool(cover_saved_name)
+                          or (archive_copy is not None and archive_copy.info.cover_index is not None))
     if only_fill_missing and info_path.is_file():
         try:
             old_info = json.loads(info_path.read_text(encoding="utf-8"))
@@ -1379,6 +1408,7 @@ def run_organize_batch(
     on_log: Any = None,
     on_progress: Any = None,
     stop_event: Any = None,
+    selected_files: list[Path] | None = None,
 ) -> dict[str, Any]:
     from app_config import resolve_app_path
 
@@ -1393,10 +1423,18 @@ def run_organize_batch(
     supported_exts = {e.lower() for e in org_cfg.get("supported_extensions", [".mp3", ".flac", ".wav", ".m4a", ".ogg", ".opus"])}
     recursive_scan = bool(org_cfg.get("recursive_scan", True))
     save_to_source_dir = bool(org_cfg.get("save_to_source_dir", False))
+    compress = bool(org_cfg.get("compress_audio", False))
+    bitrate = org_cfg.get("bitrate_kbps", DEFAULT_BITRATE)
+    if compress and save_to_source_dir:
+        raise ValueError("压缩只用于独立曲库副本，请先关闭「保存到源目录」")
+    if compress and bitrate not in BITRATES:
+        raise ValueError("目标码率必须是 128、192、256 或 320 kbps")
+    by_artist = not save_to_source_dir and bool(naming_cfg.get("artist_folder", False))
     verify_duration = bool(org_cfg.get("verify_duration", True))
     max_duration_diff_sec = max(1.0, float(org_cfg.get("max_duration_diff_sec", 10.0)))
-    move_source = bool(org_cfg.get("move_source", True))
-    move_unmatched = bool(org_cfg.get("move_unmatched", True))
+    allow_move = not compress and override_input is None and selected_files is None
+    move_source = allow_move and bool(org_cfg.get("move_source", True))
+    move_unmatched = allow_move and bool(org_cfg.get("move_unmatched", True))
     conflict_policy = str(org_cfg.get("conflict_policy", "skip")).lower()
     delay_sec = max(0.0, float(org_cfg.get("request_delay_sec", 0.35)))
     write_tags = bool(org_cfg.get("write_audio_tags", True))
@@ -1409,7 +1447,7 @@ def run_organize_batch(
     unmatched_dir = resolve_app_path(paths_cfg.get("unmatched", "unmatched"), base_dir)
     db_path = resolve_app_path(paths_cfg.get("database", "library.db"), base_dir)
 
-    if override_input is None:
+    if override_input is None and selected_files is None:
         input_dir.mkdir(parents=True, exist_ok=True)
     if not save_to_source_dir:
         library_dir.mkdir(parents=True, exist_ok=True)
@@ -1417,7 +1455,7 @@ def run_organize_batch(
             unmatched_dir.mkdir(parents=True, exist_ok=True)
 
     exclude_tuple = () if save_to_source_dir else (library_dir, unmatched_dir)
-    files = collect_audio_files(
+    files = selected_files if selected_files is not None else collect_audio_files(
         input_dir=input_dir,
         supported_exts=supported_exts,
         recursive=recursive_scan,
@@ -1425,6 +1463,8 @@ def run_organize_batch(
     )
 
     total = len(files)
+    if compress and any(p.resolve().is_relative_to(library_dir.resolve()) for p in files):
+        raise ValueError("压缩时请将存储目录设在原件所在目录之外，避免覆盖原件")
     if total == 0:
         mode_hint = "（已开启递归扫描子目录）" if recursive_scan else "（仅扫描顶层目录）"
         emit("warn", f"输入目录中没有找到可处理的音频文件{mode_hint}：{input_dir}")
@@ -1437,6 +1477,10 @@ def run_organize_batch(
         folder_desc = "保存到源目录（就地生成歌词/JSON/封面）"
     else:
         folder_desc = "独立子文件夹" if per_song_folder else "单目录平铺"
+        if by_artist:
+            folder_desc = "按歌手归档 / " + folder_desc
+        if compress:
+            emit("info", f"已开启副本压缩，目标 MP3 {bitrate} kbps。保留全部原件。")
     dur_desc = f"时长校验 ±{max_duration_diff_sec:.0f}s" if verify_duration else "不限时长"
     emit("info", f"共发现 {total} 首待整理歌曲（{mode_desc} | {folder_desc} | {dur_desc}）...")
 
@@ -1447,6 +1491,8 @@ def run_organize_batch(
     skip_cnt = 0
     miss_cnt = 0
     err_cnt = 0
+    encoded = copied = failed = original_bytes = archive_bytes = 0
+    artists: set[str] = set()
     stopped = False
     rows: list[dict[str, str]] = []
 
@@ -1494,7 +1540,7 @@ def run_organize_batch(
                             status_label = "未命中"
 
                         # 保存到源目录模式下，未命中/时长不符的歌曲一律安全保留在原源目录不乱挪！
-                        if (not save_to_source_dir) and move_unmatched and override_input is None and src_file.exists():
+                        if (not save_to_source_dir) and move_unmatched and src_file.exists():
                             moved = safe_move(src_file, unmatched_dir)
                             emit("warn", f"  已移至未匹配目录：{moved.name}")
                         miss_cnt += 1
@@ -1504,14 +1550,18 @@ def run_organize_batch(
                     continue
 
                 unified_name = format_unified_name(naming_pattern, meta)
-                if save_to_source_dir:
-                    song_folder = src_file.parent
-                else:
-                    song_folder = (library_dir / unified_name) if per_song_folder else library_dir
+                plan = ArchiveCopy(src_file, probe(src_file), bitrate) if compress else None
+                suffix = plan.suffix if plan else src_file.suffix.lower()
+                root = src_file.parent if save_to_source_dir else library_dir
+                dest_audio = archive_path(root, meta, unified_name, suffix, by_artist, per_song_folder)
+                song_folder = dest_audio.parent
+                if not song_folder.resolve().is_relative_to(root.resolve()):
+                    raise ValueError("目标目录超出了所选曲库范围")
                 song_folder.mkdir(parents=True, exist_ok=True)
-                dest_audio = song_folder / f"{unified_name}{src_file.suffix.lower()}"
 
                 same_file = is_same_file_path(src_file, dest_audio)
+                if plan and (same_file or dest_audio.is_symlink()):
+                    raise AudioError("归档路径指向原件或符号链接，已取消写入")
                 styles_str = " / ".join(meta.styles) if meta.styles else "未分类"
 
                 # 情况 1: 源文件本身已在目标位置（源目录模式已规范命名，或平铺原地整理）
@@ -1585,8 +1635,10 @@ def run_organize_batch(
                         base_uname = unified_name
                         while True:
                             cand_uname = f"{base_uname} ({dup_idx})"
-                            cand_folder = src_file.parent if save_to_source_dir else ((library_dir / cand_uname) if per_song_folder else library_dir)
-                            cand_audio = cand_folder / f"{cand_uname}{src_file.suffix.lower()}"
+                            cand_audio = archive_path(root, meta, cand_uname, suffix, by_artist, per_song_folder)
+                            cand_folder = cand_audio.parent
+                            if not cand_folder.resolve().is_relative_to(root.resolve()):
+                                raise ValueError("目标目录超出了所选曲库范围")
                             if not cand_audio.exists():
                                 unified_name = cand_uname
                                 song_folder = cand_folder
@@ -1596,12 +1648,18 @@ def run_organize_batch(
                             dup_idx += 1
 
                     elif conflict_policy == "overwrite":
-                        if (move_source or save_to_source_dir) and override_input is None:
+                        if move_source:
                             dest_audio.unlink(missing_ok=True)
+                    else:
+                        raise ValueError(f"不支持的同名冲突策略：{conflict_policy}")
 
                 # 情况 3: 移动/重命名或复制音频文件，写出标签 / .lrc / .json / .jpg 并入库
                 # 在「保存到源目录」模式下，默认直接重命名原文件（除非用户显式关闭 move_source 希望保留旧名原文件副本）
-                if move_source and override_input is None:
+                if plan:
+                    source_size = src_file.stat().st_size
+                    action = f"转为 MP3 {bitrate} kbps" if plan.encode else "保留原编码"
+                    emit("info", f"  {action}  ·  {dest_audio.relative_to(root)}")
+                elif move_source:
                     shutil.move(str(src_file), str(dest_audio))
                 else:
                     shutil.copy2(str(src_file), str(dest_audio))
@@ -1619,7 +1677,17 @@ def run_organize_batch(
                     write_tags=write_tags,
                     save_cover_file=save_cover_file,
                     only_fill_missing=False,
+                    archive_copy=plan,
                 )
+                if by_artist:
+                    artists.add(artist_directory(meta).casefold())
+                if plan:
+                    original_bytes += source_size
+                    archive_bytes += dest_audio.stat().st_size
+                    if plan.encode:
+                        encoded += 1
+                    else:
+                        copied += 1
 
                 lrc_str = f"有({meta.lyric_source})" if has_lrc else "无"
                 loc_tag = "已保存至源目录" if save_to_source_dir else "已入库"
@@ -1633,6 +1701,11 @@ def run_organize_batch(
                     "lrc": lrc_str,
                 })
 
+            except AudioError as exc:
+                failed += 1
+                err_cnt += 1
+                emit("error", f"  压缩归档失败，已保留原件：{src_file.name} ({exc})")
+                rows.append({"orig": display_name, "status": "压缩归档失败", "name": "-", "styles": "-", "lrc": "-"})
             except PermissionError as exc:
                 err_cnt += 1
                 emit("error", f"  处理失败（文件正被播放器或其他程序占用，请关闭占用后重试）：{src_file.name} ({exc})")
@@ -1656,7 +1729,22 @@ def run_organize_batch(
         conn.close()
 
     emit("info", f"任务结束：成功入库 {ok_cnt} 首 | 跳过/已同步 {skip_cnt} 首 | 未命中/时长拦截 {miss_cnt} 首 | 异常 {err_cnt} 首")
+    if by_artist:
+        emit("info", f"本次归档到 {len(artists)} 个歌手目录")
+    if compress:
+        emit("info", f"转码 {encoded} 首    保留原编码 {copied} 首    压缩归档失败 {failed} 首")
+        if original_bytes:
+            diff = original_bytes - archive_bytes
+            change = "减少" if diff >= 0 else "增加"
+            emit("info", f"原件 {original_bytes / 1e6:.2f} MB → 副本 {archive_bytes / 1e6:.2f} MB，"
+                         f"副本体积{change} {abs(diff) / 1e6:.2f} MB（{abs(diff) / original_bytes:.1%}）")
     return {
+        "artist_folders": len(artists),
+        "transcoded": encoded,
+        "copied": copied,
+        "compression_errors": failed,
+        "original_bytes": original_bytes,
+        "archive_bytes": archive_bytes,
         "ok": ok_cnt,
         "skipped": skip_cnt,
         "missed": miss_cnt,

@@ -93,7 +93,7 @@ jobs:
           name: audio-tools
           path: build
       - run: python -m pip install -r requirements.txt
-      - run: python build.py
+      - run: python build.py --audio-tools build/audio-tools.zip
       - name: Check UI, signing flow and embedded icons
         env:
           CHECK_WINDOWS_EXE: '1'
@@ -184,6 +184,8 @@ jobs:
               echo
             fi
             printf '### Windows 绿色版\n\n下载 `%s` 后双击运行，无需安装 Python。\n\n' "$exe"
+            echo '已内置 FFmpeg 和 LAME。普通用户只需下载 EXE，audio-tools.zip 包含对应的工具、源码、构建脚本和许可证。'
+            echo
             echo '此版本未进行代码签名，Windows 可能提示“未知发布者”。'
             printf '\nSHA-256  `%s`\n' "$(sha256sum "dist/$exe" | cut -d ' ' -f 1)"
           } > "$notes"

@@ -56,6 +56,7 @@ class PackagingTests(unittest.TestCase):
                 patch.object(sys, "platform", "win32"),
                 patch.object(sys, "argv", ["build.py", "--sign", "AB" * 20]),
                 patch("shutil.which", return_value="signtool.exe"),
+                patch("build.prepare_tools", return_value=Path(tmp) / "audio"),
                 patch("subprocess.run", side_effect=run),
             ):
                 self.assertEqual(build.main(), 1)
@@ -113,9 +114,34 @@ class DesktopTests(unittest.TestCase):
                 app.var_org_save_source.set(True)
                 app._on_toggle_quick_options()
                 self.assertEqual(app.ent_org_library.cget("state"), "disabled")
+                self.assertEqual(app.sw_artist_folder.cget("state"), "disabled")
+                self.assertEqual(app.chk_compress.cget("state"), "disabled")
                 app.var_org_save_source.set(False)
                 app._on_toggle_quick_options()
                 self.assertEqual(app.ent_org_library.cget("state"), "normal")
+                self.assertEqual(app.quick_bitrate.get(), "320 kbps")
+                self.assertEqual(app.quick_bitrate.cget("state"), "disabled")
+                app.chk_artist_folder.toggle()
+                app.chk_compress.toggle()
+                app.update()
+                self.assertTrue(app.sw_artist_folder.get())
+                self.assertIn("陈小春", app.lbl_naming_preview.cget("text"))
+                self.assertTrue(app.sw_compress.get())
+                self.assertEqual(app.sw_save_to_source.cget("state"), "disabled")
+                for switch in (app.sw_move_source, app.sw_move_unmatched):
+                    self.assertFalse(switch.get())
+                    self.assertEqual(switch.cget("state"), "disabled")
+                app.settings_bitrate.set("192 kbps")
+                app._auto_save_switch_change()
+                self.assertEqual(app.quick_bitrate.get(), "192 kbps")
+                saved, _ = gui_app.load_or_init_config(app.cfg_path)
+                self.assertTrue(saved["naming"]["artist_folder"])
+                self.assertEqual(saved["organize"]["bitrate_kbps"], 192)
+                self.assertTrue(saved["organize"]["compress_audio"])
+                self.assertFalse(saved["organize"]["move_source"])
+                app.sw_compress.toggle()
+                self.assertFalse(app.chk_compress.get())
+                self.assertEqual(app.chk_source.cget("state"), "normal")
                 app._append_log("success", "测试日志")
                 for choice in ("浅色", "深色"):
                     app._on_change_theme(choice)

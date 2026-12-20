@@ -12,16 +12,41 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.request import urlopen
+from zipfile import BadZipFile, ZipFile
 
 ROOT = Path(__file__).resolve().parent
 VERSION_FILE = ROOT / "version.py"
 ICON = ROOT / "assets" / "MusicLibrary.ico"
+AUDIO_URL = "https://github.com/RyanAndArthur/Music-Synth/releases/download/v1.1.2/audio-tools.zip"
+AUDIO_SHA256 = "adb2ecf9b856c5c61147acd9c3ad41a6166f6a78dd8e1e470a9e7349307bc6cf"
+
+
+def prepare_tools(work: Path, archive: Path | None) -> Path:
+    """CI 使用同一次构建的工具包。本地首次打包下载并校验已发布的工具包。"""
+    if archive is None:
+        archive = work / "audio-tools.zip"
+        if not archive.is_file():
+            print("正在下载 Windows 音频打包工具…")
+            with urlopen(AUDIO_URL, timeout=90) as response:
+                data = response.read()
+            if hashlib.sha256(data).hexdigest() != AUDIO_SHA256:
+                raise ValueError("音频工具下载校验失败")
+            archive.write_bytes(data)
+        elif hashlib.sha256(archive.read_bytes()).hexdigest() != AUDIO_SHA256:
+            raise ValueError("音频工具校验失败。自行编译时请通过 --audio-tools 指定工具包")
+    folder = work / "audio"
+    with ZipFile(archive) as bundle:
+        for name in ("ffmpeg.exe", "ffprobe.exe", "FFmpeg-LGPL.txt", "LAME-COPYING.txt", "LAME-LICENSE.txt"):
+            bundle.extract(name, folder)
+    return folder
 
 
 def read_version() -> tuple[str, str]:
@@ -63,6 +88,7 @@ def main() -> int:
                         help="使用当前用户个人证书库中的代码签名证书，指定 SHA-1 指纹")
     parser.add_argument("--timestamp-url", default="http://timestamp.digicert.com",
                         help="签名时使用的 RFC 3161 时间戳服务地址")
+    parser.add_argument("--audio-tools", type=Path, help="可信的自编译 audio-tools.zip 路径")
     args = parser.parse_args()
 
     if sys.platform != "win32":
@@ -92,6 +118,7 @@ def main() -> int:
         "--clean",
         "--onefile",
         "--windowed",
+        "--noupx",
         "--icon", str(ICON),
         "--add-data", f"{ICON}:assets",
         "--name",
@@ -115,6 +142,8 @@ def main() -> int:
     work = ROOT / "build"
     work.mkdir(exist_ok=True)
     try:
+        audio = prepare_tools(work, args.audio_tools)
+        cmd.extend(["--add-data", f"{audio}:audio"])
         with TemporaryDirectory(dir=work) as staging:
             cmd.extend(["--distpath", staging, str(ROOT / "gui_app.py")])
             subprocess.run(cmd, cwd=ROOT, check=True)
@@ -123,7 +152,7 @@ def main() -> int:
                 sign_and_verify(signtool, exe, args.sign, args.timestamp_url)
             out_exe.parent.mkdir(exist_ok=True)
             exe.replace(out_exe)
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except (OSError, subprocess.CalledProcessError, BadZipFile, KeyError, ValueError) as exc:
         print(f"[ERROR] 打包或签名失败，未更新 dist 产物。{exc}", file=sys.stderr)
         return 1
 
