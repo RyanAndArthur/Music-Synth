@@ -1526,16 +1526,22 @@ def run_organize_batch(
                 on_progress(idx - 1, total, display_name)
 
             try:
+                correction = src_file.with_suffix(".wvc")
+                has_correction = src_file.suffix.lower() == ".wv" and correction.is_file()
+                if has_correction:
+                    emit("info", "  保留 WavPack 原件和 WVC 校正文件。分轨及转码仅解码 WV 主音轨。")
                 if track:
                     tag_title, tag_artist = track.title, track.artist
                     local_dur_ms = round(track.duration * 1000)
+                    query_name = " - ".join(filter(None, (tag_title, tag_artist))) if tag_title else ""
                 else:
                     tag_title, tag_artist, local_dur_ms = read_audio_hints(src_file)
+                    query_name = src_file.stem
                 dur_tag = f" [时长 {fmt_ms(local_dur_ms)}]" if local_dur_ms > 0 else ""
                 emit("info", f"[{idx}/{total}] 正在检索：{display_name}{dur_tag}")
 
                 meta, used_query, is_net_err, reject_reason = query_song_multi_source(
-                    tag_title if track else src_file.stem,
+                    query_name,
                     session,
                     tag_title=tag_title,
                     tag_artist=tag_artist,
@@ -1569,7 +1575,7 @@ def run_organize_batch(
                             status_label = "未命中"
 
                         # 保存到源目录模式下，未命中/时长不符的歌曲一律安全保留在原源目录不乱挪！
-                        if (not save_to_source_dir) and move_unmatched and src_file.exists():
+                        if (not save_to_source_dir) and move_unmatched and not has_correction and src_file.exists():
                             moved = safe_move(src_file, unmatched_dir)
                             emit("warn", f"  已移至未匹配目录：{moved.name}")
                         miss_cnt += 1
@@ -1688,18 +1694,21 @@ def run_organize_batch(
                             dup_idx += 1
 
                     elif conflict_policy == "overwrite":
-                        if move_source and not plan:
+                        if move_source and not plan and not has_correction:
                             dest_audio.unlink(missing_ok=True)
                     else:
                         raise ValueError(f"不支持的同名冲突策略：{conflict_policy}")
 
                 # 情况 3: 移动/重命名或复制音频文件，写出标签 / .lrc / .json / .jpg 并入库
                 # 在「保存到源目录」模式下，默认直接重命名原文件（除非用户显式关闭 move_source 希望保留旧名原文件副本）
+                copy_correction = has_correction and suffix == ".wv"
+                if copy_correction and dest_audio.with_suffix(".wvc").exists():
+                    raise AudioError("目标目录已有同名 WVC 校正文件，请选择自动编号")
                 if plan:
                     source_size = src_file.stat().st_size
                     action = f"转为 MP3 {bitrate} kbps" if plan.encode else ("分轨为 FLAC" if track else "保留原编码")
                     emit("info", f"  {action}  ·  {dest_audio.relative_to(root)}")
-                elif move_source:
+                elif move_source and not has_correction:
                     shutil.move(str(src_file), str(dest_audio))
                 else:
                     shutil.copy2(str(src_file), str(dest_audio))
@@ -1719,6 +1728,8 @@ def run_organize_batch(
                     only_fill_missing=False,
                     archive_copy=plan,
                 )
+                if copy_correction:
+                    shutil.copy2(correction, dest_audio.with_suffix(".wvc"))
                 if by_artist:
                     artists.add(artist_directory(meta).casefold())
                 if track:
@@ -1808,7 +1819,7 @@ def main() -> int:
     from app_config import get_app_dir, load_or_init_config, resolve_app_path
 
     parser = argparse.ArgumentParser(description="独立音乐曲库整理与统一命名入库工具")
-    parser.add_argument("input_path", nargs="?", help="可选：指定待整理目录或单个音频文件（默认读取 config.yaml 的 input）")
+    parser.add_argument("input_path", nargs="?", help="可选：指定待整理目录、音频文件或 CUE 曲目表（默认读取 config.yaml 的 input）")
     parser.add_argument("--config", default="", help="配置文件路径")
     parser.add_argument("--copy", action="store_true", help="复制文件入库（保留 input 原文件）")
     parser.add_argument("--overwrite", action="store_true", help="曲库已存在同名歌曲时强制覆盖")

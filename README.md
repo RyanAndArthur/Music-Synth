@@ -18,9 +18,35 @@
 ### 方式一：直接使用绿色版 EXE（推荐）
 从 [GitHub Releases](https://github.com/RyanAndArthur/Music-Synth/releases/latest) 下载最新版的 `MusicLibrary_vX.Y.Z.exe`，放到可写目录直接双击运行即可。Windows x64 版已内置 FFmpeg 和 FFprobe，使用时只需这一个 EXE。
 
+### 支持的音频格式
+
+| 类型 | 文件后缀 | 主要标签 |
+| --- | --- | --- |
+| Monkey’s Audio、WavPack | `.ape`、`.wv` | APEv2 |
+| AIFF、WAV | `.aif`、`.aiff`、`.aifc`、`.wav` | 容器内的 ID3 |
+| Windows Media Audio | `.wma` | ASF |
+| AAC、MP3 | `.aac`（ADTS）、`.mp3` | ID3 |
+| FLAC、Ogg Vorbis、Opus | `.flac`、`.ogg`、`.opus` | Vorbis Comment |
+| AAC、ALAC | `.m4a` | MP4 |
+
+从旧版升级会自动扩展原来的六种默认后缀。自定义列表会保留，可到「偏好设置 → 支持的音频后缀」中添加。播放仍调用 Windows 默认播放器，需要播放器能解码对应格式。受 DRM 保护的文件不支持转码。
+
+### CUE 自动分轨
+
+1. 将外部 `.cue` 与它引用的音频放在同一目录。可以批量扫描文件夹，也可以在「选择歌曲整理」中选择曲目表或原盘音频。
+2. 保持「CUE 自动分轨」开启。默认生成 FLAC，打开「压缩为 MP3」后，分轨会直接输出所选码率的 MP3。需要 MP3 时请先关闭「保存到源目录」。FLAC 不会提升有损音源的音质。
+3. 点击「开始批量整理」。分轨始终保留原盘和曲目表。独立曲库沿用歌手归档、命名和同名策略。保存到源目录时会在原盘旁生成「曲目表名 (分轨)」文件夹，批量整理会跳过该输出目录。
+
+支持单个或多个 `FILE` 的音频曲目表。按每秒 75 帧将 `INDEX 01` 换算为采样位置，后一轨起点就是前一轨终点，最后一轨到文件末尾。首轨前的隐藏音频不会单独导出。每轨优先采用 CUE 的曲名、表演者和专辑，按单轨时长匹配歌词和封面。没有在线匹配时仍可使用曲目表入库。
+
+- 建议使用 UTF-8，也可读取带 BOM 的 UTF-16 及常见的 GBK / GB18030 编码。若文字显示异常，请将 CUE 另存为 UTF-8。
+- `FILE` 请填写同目录文件名。若仍指向转换前的 WAV，程序会尝试同名且唯一的其他音频。引用缺失、索引越界、时间倒序或存在数据轨时，跳过该表并在日志中提示。
+- WavPack 混合模式的 `.wvc` 校正文件与原件一同保留。归档为 WV 时会复制同名校正文件，转码和分轨只解码 WV 主音轨。
+- 命令行可运行 `python organize_music.py "D:/Music/专辑.cue"`。配置项 `organize.split_cue` 默认为 `true`。关闭后，扫描时按普通音频文件处理，适用常规移动设置。
+
 ### 按歌手归档与音频压缩
 
-首页与「偏好设置 → 曲库归档与音频优化」共用两个新开关，默认均关闭。先关闭「保存到源目录」，再选择独立的存储目录。新设置在下次整理时生效，已有曲库不会自动迁移。
+「按歌手归档」和「压缩为 MP3」默认关闭，可在首页或「偏好设置 → 曲库归档与音频优化」开启。先关闭「保存到源目录」，再选择独立的存储目录。新设置在下次整理时生效，已有曲库不会自动迁移。
 
 | 按歌手归档 | 每首歌创建独立子文件夹 | 路径示例 |
 | --- | --- | --- |
@@ -31,7 +57,7 @@
 
 合唱歌曲按第一位歌手归档，标签保留完整歌手信息。缺少歌手时使用「未知歌手」。歌曲、歌词、封面和 JSON 使用同一目录。仅开启歌手归档时仍沿用原先的移动或复制设置。
 
-**压缩为 MP3** 可选 128、192、256 和 320 kbps，默认 320 kbps。FLAC、ALAC 和 PCM WAV 会生成 MP3 副本。有损音频仅在码率高于目标时转码，其他歌曲保留原编码和扩展名。开启写入标签后，副本仍会更新歌曲信息。
+**压缩为 MP3** 可选 128、192、256 和 320 kbps，默认 320 kbps。APE、无损 WV、FLAC、ALAC、WMA Lossless 和 PCM 音频会生成 MP3 副本。普通有损单曲仅在码率高于目标时转码，其他歌曲保留原编码和扩展名。开启写入标签后，副本仍会更新歌曲信息。
 
 - 开启压缩会关闭原件和未匹配歌曲的移动操作，关闭压缩后如需移动请手动重新开启。源目录模式和压缩模式互斥，存储目录不能包含待压缩的原件。
 - 转码后先校验格式、码率、时长和解码结果，再替换目标音频。默认同名策略会跳过已有音频。如果下调码率后希望重新生成已有 MP3，请从原件整理并选择「覆盖」或「自动编号」。
@@ -41,7 +67,7 @@
 
 ### 方式二：从源码运行
 
-从源码使用压缩功能时，需将包含 libmp3lame 的 FFmpeg 和 FFprobe 加入 PATH，或先在 Windows 上运行一次打包脚本。
+从源码使用分轨或压缩功能时，需将包含 libmp3lame 的 FFmpeg 和 FFprobe 加入 PATH，或先在 Windows 上运行一次打包脚本。
 ```bash
 git clone https://github.com/RyanAndArthur/Music-Synth.git
 cd Music-Synth
@@ -68,14 +94,14 @@ python search_music.py
 build_exe.bat
 
 # 或命令行指定新版本号（自动更新 version.py 并打包）
-python build.py --version 1.1.2
+python build.py --version 1.1.3
 ```
 
 ### 自动发布到 GitHub Releases
 
-将 `version.py` 的 `__version__` 改为新的版本号（例如 `1.1.2`），随代码一起推送或合并到 `main`。如需更新说明，可在同一次推送中加入 `releases/v1.1.2.md`。
+将 `version.py` 的 `__version__` 改为新的版本号（例如 `1.1.3`），随代码一起推送或合并到 `main`。如需更新说明，可在同一次推送中加入 `releases/v1.1.3.md`。
 
-[Windows EXE 工作流](https://github.com/RyanAndArthur/Music-Synth/actions/workflows/windows.yml) 比较整次推送前后的版本号。版本变化后，工作流会在 Windows 上打包、测试并启动 EXE。检查通过后，自动为该提交创建 `v1.1.2` 标签和 Release，上传已测试的 `MusicLibrary_v1.1.2.exe`，并在发布说明中提供 SHA-256 校验值。
+[Windows EXE 工作流](https://github.com/RyanAndArthur/Music-Synth/actions/workflows/windows.yml) 比较整次推送前后的版本号。版本变化后，工作流会在 Windows 上打包、测试并启动 EXE。检查通过后，自动为该提交创建 `v1.1.3` 标签和 Release，上传已测试的 `MusicLibrary_v1.1.3.exe`，并在发布说明中提供 SHA-256 校验值。
 
 版本号未变化或手动运行工作流时只构建和测试。已有版本不会被覆盖。如果发布时遇到临时错误，可在对应的 Actions 运行记录中重试失败的任务。
 
@@ -96,7 +122,7 @@ Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Format-List Subject, Thumb
 
 ```powershell
 python build.py --sign "<证书指纹>"
-Get-AuthenticodeSignature .\dist\MusicLibrary_v1.1.2.exe | Format-List Status, SignerCertificate
+Get-AuthenticodeSignature .\dist\MusicLibrary_v1.1.3.exe | Format-List Status, SignerCertificate
 ```
 
 构建脚本使用 SHA-256 签名并请求 RFC 3161 时间戳，默认使用 DigiCert，支持 `--timestamp-url`。指定 `--sign` 后，签名或验证失败会返回非零退出码并保留 `dist` 中的旧文件。请先确认本次构建成功，再分发相应版本。
@@ -109,7 +135,9 @@ music-library-tool/
 ├── ui_theme.py         # 黑金主题与窗口图标
 ├── assets/MusicLibrary.ico  # 多尺寸 Windows 图标
 ├── organize_music.py   # 多源联网检索、递归扫描、标签写入与统一命名引擎
-├── audio_tools.py      # 音轨检测、MP3 转码与归档校验
+├── audio_tools.py      # 音轨检测、分轨转码与归档校验
+├── audio_tags.py       # 音频格式、标签和封面
+├── cue_sheet.py        # CUE 解析与分轨边界计算
 ├── tools/build-audio.sh  # Windows 音频工具交叉编译脚本
 ├── search_music.py     # 命令行交互式曲库检索工具
 ├── db.py               # SQLite 索引读写与重建模块
@@ -125,7 +153,7 @@ music-library-tool/
 
 Windows 版使用独立进程运行 [FFmpeg 8.1.4](https://ffmpeg.org/) 和 FFprobe（LGPL 2.1 或更高版本），MP3 编码使用 [LAME 3.100](https://lame.sourceforge.io/)（LGPL）。本项目使用精简构建配置，未修改这两个上游项目的源码。第三方组件沿用各自许可证。
 
-每个 Release 的 `audio-tools.zip` 包含本次打包所用程序、许可证、对应源码压缩包和构建脚本。首次本地打包会下载并核验 v1.1.2 工具包，离线环境可将它预先放到 `build/audio-tools.zip`。在 Linux 上安装 MinGW-w64、make、curl、xz 和 zip 后，运行 `bash tools/build-audio.sh` 可重新构建。在 Windows 上用 `python build.py --audio-tools 路径` 可指定自己构建的可信工具包。
+每个 Release 的 `audio-tools.zip` 包含本次打包所用程序、许可证、对应源码压缩包和构建脚本。首次本地打包会下载并核验 v1.1.3 工具包，离线环境可用 `python build.py --audio-tools audio-tools.zip` 指定已下载的工具包。在 Linux 上安装 MinGW-w64、make、curl、xz 和 zip 后，运行 `bash tools/build-audio.sh` 可重新构建。在 Windows 上用 `python build.py --audio-tools 路径` 可指定自己构建的可信工具包。
 
 ## License
 

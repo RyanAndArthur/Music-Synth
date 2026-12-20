@@ -59,6 +59,8 @@ def _local_audio(name: str, folder: Path, siblings: list[Path], protected: set[P
     # 仅引用同目录文件，不访问 CUE 指定的绝对路径、网络位置或上级目录。
     name = name.replace("\\", "/").removeprefix("./")
     if "/" in name or ":" in name or "\0" in name or not name.strip():
+        basename = name.rsplit("/", 1)[-1].casefold()
+        protected.update(p for p in siblings if p.name.casefold() == basename)
         raise ValueError("FILE 必须指向同目录音频")
     matches = [p for p in siblings if p.name.casefold() == name.casefold()]
     if not matches and Path(name).suffix.lower() in AUDIO_EXTS:
@@ -172,7 +174,7 @@ def read_tracks(sheet: Path, protected: set[Path], allowed: set[str],
 def expand_cues(files: list[Path], allowed: set[str], explicit: bool,
                 on_error: Callable[[Path, str], None]) -> tuple[list[Path | CueTrack], set[Path]]:
     """手选曲目只关联所选音频，手选 CUE 则读取表中全部音频。"""
-    audio = {p.parent.resolve() / p.name for p in files if p.suffix.lower() != ".cue"}
+    audio = {p.parent.resolve() / p.name for p in files if p.suffix.lower() != ".cue"} if explicit else set()
     sheets = {p.parent.resolve() / p.name for p in files if p.suffix.lower() == ".cue"}
     nearby = set()
     if explicit:
@@ -190,5 +192,6 @@ def expand_cues(files: list[Path], allowed: set[str], explicit: bool,
             handled.update(t.source for t in tracks)
         except (AudioError, ValueError, OSError) as exc:
             on_error(sheet, str(exc))
-    tasks.extend(p for p in files if p.suffix.lower() != ".cue" and p.parent.resolve() / p.name not in protected)
+    tasks.extend(p for p in files if p.suffix.lower() != ".cue"
+                 and (not protected or (p.parent.resolve() / p.name) not in protected))
     return tasks, protected

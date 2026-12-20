@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from audio_tags import AUDIO_EXTS, FORMATS, read_embedded, write_embedded
+from cue_sheet import OUTPUT_MARKER
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS songs (
@@ -493,6 +494,7 @@ def rebuild_index_from_library(conn: sqlite3.Connection, library_dir: Path) -> i
 
     records_to_insert: list[dict[str, Any]] = []
     indexed_audio_lower: set[str] = set()
+    split_albums: set[Path] = set()
 
     # Pass 1: 从配套 JSON 恢复完整元数据
     for info_file in sorted(library_dir.rglob("*.json")):
@@ -524,6 +526,11 @@ def rebuild_index_from_library(conn: sqlite3.Connection, library_dir: Path) -> i
                     continue
                 audio_path = found_alt
 
+            # 在源目录模式中，已有分轨记录的原盘不再作为一首独立歌曲收录。
+            original = data.get("original_filename")
+            if (data.get("track_number") and isinstance(original, str) and Path(original).name == original
+                    and (folder / OUTPUT_MARKER).is_file()):
+                split_albums.add(folder.parent / original)
             norm_audio = normalize_storage_path(audio_path)
             if norm_audio.lower() in indexed_audio_lower:
                 continue
@@ -560,7 +567,7 @@ def rebuild_index_from_library(conn: sqlite3.Connection, library_dir: Path) -> i
 
     # Pass 2: 兜底扫描目录中无配套 JSON 的音频文件
     for p in sorted(library_dir.rglob("*")):
-        if not p.is_file() or p.name.startswith(".") or p.suffix.lower() not in AUDIO_EXTS:
+        if p in split_albums or not p.is_file() or p.name.startswith(".") or p.suffix.lower() not in AUDIO_EXTS:
             continue
         norm_audio = normalize_storage_path(p)
         if norm_audio.lower() in indexed_audio_lower:

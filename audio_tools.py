@@ -66,9 +66,11 @@ class AudioInfo:
     sample_rate: int
     channels: int
     cover_index: int | None
+    hybrid: bool = False
 
     def needs_mp3(self, target: int) -> bool:
-        if self.codec in ("flac", "alac", "ape", "wavpack", "wmalossless") or self.codec.startswith("pcm_"):
+        if not self.hybrid and (self.codec in ("flac", "alac", "ape", "wavpack", "wmalossless")
+                                or self.codec.startswith("pcm_")):
             return True
         # AAC 等编码器报告的是平均值，标称 128 kbps 可能实测为 128011 bps。
         return round(self.bitrate / 1000) > target
@@ -93,6 +95,11 @@ def probe(path: Path) -> AudioInfo:
             raise ValueError("无有效时长")
         codec = audio["codec_name"]
         bitrate = int(audio.get("bit_rate") or 0)
+        hybrid = False
+        if codec == "wavpack":
+            with path.open("rb") as stream:
+                header = stream.read(32)
+            hybrid = header.startswith(b"wvpk") and bool(int.from_bytes(header[24:28], "little") & 8)
         if codec == "aac" and path.suffix.lower() == ".aac":
             # 裸 ADTS 无时长索引，VBR 文件仅靠前几帧估算容易导致转码校验误报。
             packets = _run("ffprobe", "-protocol_whitelist", "file", "-select_streams", "a:0",
@@ -102,15 +109,17 @@ def probe(path: Path) -> AudioInfo:
                 fields = line.split(",")
                 if len(fields) >= 2 and fields[0] != "N/A" and fields[1].isdigit():
                     seconds += float(fields[0])
-                    size += int(fields[1])
+                    # ADTS 每帧至少有 7 字节封装，排除它以免 192 kbps 文件被误判为 195。
+                    size += max(0, int(fields[1]) - 7)
             if seconds > 0:
                 duration, bitrate = seconds, round(size * 8 / seconds)
-        elif not bitrate and codec in ("opus", "vorbis", "aac", "mp3", "wmav1", "wmav2", "wmapro", "wmavoice"):
+        elif not bitrate and (hybrid or codec in ("opus", "vorbis", "aac", "mp3", "wmav1", "wmav2",
+                                                 "wmapro", "wmavoice")):
             packets = _run("ffprobe", "-protocol_whitelist", "file", "-select_streams", "a:0",
                            "-show_entries", "packet=size", "-of", "csv=p=0", src)
             sizes = (line.split(",", 1)[0] for line in packets.splitlines())
             bitrate = round(sum(int(n) for n in sizes if n.isdigit()) * 8 / duration)
-        return AudioInfo(codec, duration, bitrate, int(audio["sample_rate"]), int(audio["channels"]), cover)
+        return AudioInfo(codec, duration, bitrate, int(audio["sample_rate"]), int(audio["channels"]), cover, hybrid)
     except (ValueError, KeyError, StopIteration, TypeError) as exc:
         raise AudioError(f"无法读取音轨信息：{path.name}") from exc
 

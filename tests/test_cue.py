@@ -185,6 +185,8 @@ class CueTests(unittest.TestCase):
         self.assertEqual(len(list(self.src.rglob("*.flac"))), 2)
         self.assertEqual(self.batch()["skipped"], 2, self.log)
         self.assertTrue(first.exists() and second.exists())
+        with closing(db.connect_db(self.root / "library.db")) as conn:
+            self.assertEqual(db.rebuild_index_from_library(conn, self.src), 2)
 
     @tools
     def test_bad_sheets_never_move_album(self):
@@ -200,6 +202,15 @@ class CueTests(unittest.TestCase):
         with patch("cue_sheet.probe", side_effect=AssertionError):
             self.assertEqual(self.batch(selected_files=[self.sheet])["cue_errors"], 1)
         self.assertEqual(src.read_bytes(), original)
+
+    def test_wavpack_companion_stays_with_source(self):
+        src = self.sample(".wv")
+        correction = src.with_suffix(".wvc")
+        correction.write_bytes(b"companion")
+        self.assertEqual(self.batch(music.SongMetadata("月亮", "甲"))["ok"], 1, self.log)
+        self.assertTrue(src.is_file() and correction.is_file())
+        self.assertEqual((self.out / "甲" / "甲 - 月亮.wvc").read_bytes(), correction.read_bytes())
+        self.assertFalse(audio.AudioInfo("wavpack", 60, 180000, 44100, 2, None, hybrid=True).needs_mp3(320))
 
     @tools
     def test_split_failure_preserves_existing_copy(self):
