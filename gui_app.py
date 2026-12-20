@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-MusicLibrary Windows 桌面图形界面 (CustomTkinter v1.0.1+)
+MusicLibrary Windows 桌面图形界面 (CustomTkinter v1.1.0+)
 支持：
-  1. 批量整理入库（联网匹配歌词、元信息、风格标签、封面，统一命名归档；支持独立子文件夹与平铺原地整理）
+  1. 批量整理入库（支持「保存到源目录」只需选 input 目录，自动就地输出同名 .lrc / .json / .jpg；支持歌曲与歌词双重时长验证防错配）
   2. 曲库检索管理（按歌名 / 歌手 / 风格 / 歌词检索，封面预览，播放、定位、查歌词、编辑风格、清理失效记录）
-  3. 路径与参数可视化配置（自动同步防漏存，严格保留便携相对路径，适配跨电脑 U 盘/拷贝使用）
+  3. 路径与参数可视化配置（自动同步防漏存，严格保留便携相对路径）
 """
 
 from __future__ import annotations
@@ -50,6 +50,7 @@ CONFLICT_DISPLAY_TO_KEY = {
     "自动编号保留多份 (rename)": "rename",
 }
 CONFLICT_KEY_TO_DISPLAY = {v: k for k, v in CONFLICT_DISPLAY_TO_KEY.items()}
+SOURCE_DIR_MODE_HINT = "（已开启「保存到源目录」：直接保存在每首歌原所在文件夹，无需设置存储目录）"
 
 
 def format_duration(ms: int) -> str:
@@ -148,8 +149,8 @@ class MusicLibraryApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         self.title(f"{APP_NAME} v{__version__} — 本地音乐曲库整理与检索工具")
-        self.geometry("1160x740")
-        self.minsize(960, 640)
+        self.geometry("1160x750")
+        self.minsize(980, 650)
 
         self.ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.worker_thread: threading.Thread | None = None
@@ -267,7 +268,6 @@ class MusicLibraryApp(ctk.CTk):
         self._build_settings_page()
 
     def _show_page(self, page_key: str) -> None:
-        # 离开设置页时，自动同步并保存设置页上的所有改动，彻底杜绝忘点保存按钮导致设置失效！
         if self.current_page == "settings" and page_key != "settings":
             self._collect_settings_ui_to_cfg(show_dialog=False)
 
@@ -332,35 +332,42 @@ class MusicLibraryApp(ctk.CTk):
             command=lambda: self._open_configured_folder("input"),
         ).grid(row=0, column=3, padx=(4, 14), pady=(12, 6))
 
-        ctk.CTkLabel(path_card, text="存储目录 (library)：", font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold")).grid(
-            row=1, column=0, padx=(14, 8), pady=(6, 12), sticky="w"
+        self.lbl_org_lib_title = ctk.CTkLabel(
+            path_card, text="存储目录 (library)：", font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold")
         )
+        self.lbl_org_lib_title.grid(row=1, column=0, padx=(14, 8), pady=(6, 12), sticky="w")
+
         self.var_org_library = tk.StringVar()
-        ctk.CTkEntry(path_card, textvariable=self.var_org_library, font=ctk.CTkFont(family=FONT_FAMILY, size=12)).grid(
-            row=1, column=1, padx=4, pady=(6, 12), sticky="ew"
+        self.ent_org_library = ctk.CTkEntry(
+            path_card, textvariable=self.var_org_library, font=ctk.CTkFont(family=FONT_FAMILY, size=12)
         )
-        ctk.CTkButton(
+        self.ent_org_library.grid(row=1, column=1, padx=4, pady=(6, 12), sticky="ew")
+
+        self.btn_org_lib_pick = ctk.CTkButton(
             path_card,
             text="选择目录",
             width=84,
             font=ctk.CTkFont(family=FONT_FAMILY, size=12),
             command=lambda: self._quick_pick_folder("library"),
-        ).grid(row=1, column=2, padx=4, pady=(6, 12))
-        ctk.CTkButton(
+        )
+        self.btn_org_lib_pick.grid(row=1, column=2, padx=4, pady=(6, 12))
+
+        self.btn_org_lib_open = ctk.CTkButton(
             path_card,
             text="打开",
             width=60,
             fg_color="gray40",
             font=ctk.CTkFont(family=FONT_FAMILY, size=12),
             command=lambda: self._open_configured_folder("library"),
-        ).grid(row=1, column=3, padx=(4, 14), pady=(6, 12))
+        )
+        self.btn_org_lib_open.grid(row=1, column=3, padx=(4, 14), pady=(6, 12))
 
         ctrl_card = ctk.CTkFrame(page, corner_radius=10)
         ctrl_card.grid(row=2, column=0, sticky="ew", pady=(0, 12))
         ctrl_card.grid_columnconfigure(0, weight=1)
 
         btn_row = ctk.CTkFrame(ctrl_card, fg_color="transparent")
-        btn_row.grid(row=0, column=0, padx=14, pady=(12, 8), sticky="ew")
+        btn_row.grid(row=0, column=0, padx=14, pady=(12, 6), sticky="ew")
 
         self.btn_start = ctk.CTkButton(
             btn_row,
@@ -395,48 +402,82 @@ class MusicLibraryApp(ctk.CTk):
             state="disabled",
             command=self._stop_organize,
         )
-        self.btn_stop.pack(side="left", padx=(0, 14))
-
-        self.var_org_recursive = tk.BooleanVar(value=True)
-        self.chk_org_recursive = ctk.CTkCheckBox(
-            btn_row,
-            text="包含子文件夹",
-            variable=self.var_org_recursive,
-            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
-            command=self._on_toggle_quick_recursive,
-        )
-        self.chk_org_recursive.pack(side="left", padx=(0, 12))
-
-        self.var_org_per_song = tk.BooleanVar(value=True)
-        self.chk_org_per_song = ctk.CTkCheckBox(
-            btn_row,
-            text="每首歌建子文件夹",
-            variable=self.var_org_per_song,
-            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
-            command=self._on_toggle_quick_per_song,
-        )
-        self.chk_org_per_song.pack(side="left", padx=(0, 10))
+        self.btn_stop.pack(side="left", padx=(0, 10))
 
         ctk.CTkButton(
             btn_row,
             text="清空日志",
             height=34,
-            width=78,
+            width=80,
             fg_color="gray40",
             font=ctk.CTkFont(family=FONT_FAMILY, size=12),
             command=self._clear_log,
         ).pack(side="right")
 
+        # 快捷选项条：将最常用开关直接放在首页，一目了然
+        opt_row = ctk.CTkFrame(ctrl_card, fg_color="transparent")
+        opt_row.grid(row=1, column=0, padx=14, pady=(2, 8), sticky="ew")
+
+        self.var_org_save_source = tk.BooleanVar(value=False)
+        self.chk_org_save_source = ctk.CTkCheckBox(
+            opt_row,
+            text="保存到源目录 (只需选 input)",
+            variable=self.var_org_save_source,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            command=self._on_toggle_quick_options,
+        )
+        self.chk_org_save_source.pack(side="left", padx=(0, 16))
+
+        self.var_org_recursive = tk.BooleanVar(value=True)
+        self.chk_org_recursive = ctk.CTkCheckBox(
+            opt_row,
+            text="包含子文件夹",
+            variable=self.var_org_recursive,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            command=self._on_toggle_quick_options,
+        )
+        self.chk_org_recursive.pack(side="left", padx=(0, 16))
+
+        self.var_org_per_song = tk.BooleanVar(value=True)
+        self.chk_org_per_song = ctk.CTkCheckBox(
+            opt_row,
+            text="每首歌建子文件夹",
+            variable=self.var_org_per_song,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            command=self._on_toggle_quick_options,
+        )
+        self.chk_org_per_song.pack(side="left", padx=(0, 16))
+
+        self.var_org_save_cover = tk.BooleanVar(value=False)
+        self.chk_org_save_cover = ctk.CTkCheckBox(
+            opt_row,
+            text="导出同名封面(.jpg)",
+            variable=self.var_org_save_cover,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            command=self._on_toggle_quick_options,
+        )
+        self.chk_org_save_cover.pack(side="left", padx=(0, 16))
+
+        self.var_org_verify_dur = tk.BooleanVar(value=True)
+        self.chk_org_verify_dur = ctk.CTkCheckBox(
+            opt_row,
+            text="校验歌曲时长防错配",
+            variable=self.var_org_verify_dur,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            command=self._on_toggle_quick_options,
+        )
+        self.chk_org_verify_dur.pack(side="left")
+
         self.lbl_progress = ctk.CTkLabel(
             ctrl_card,
-            text="准备就绪：支持新目录归档或读取=存储原地整理；关闭「每首歌建子文件夹」时会在单目录生成同名 .mp3 + .lrc + .json 并入库。",
+            text="准备就绪：开启「保存到源目录」后只需选择 input 目录，歌词(.lrc)、信息(.json)与封面(.jpg)将直接保存在歌曲原文件夹。",
             font=ctk.CTkFont(family=FONT_FAMILY, size=12),
             text_color=("gray35", "gray70"),
         )
-        self.lbl_progress.grid(row=1, column=0, padx=14, pady=(0, 4), sticky="w")
+        self.lbl_progress.grid(row=2, column=0, padx=14, pady=(0, 4), sticky="w")
 
         self.progress_bar = ctk.CTkProgressBar(ctrl_card, height=12)
-        self.progress_bar.grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
+        self.progress_bar.grid(row=3, column=0, padx=14, pady=(0, 12), sticky="ew")
         self.progress_bar.set(0.0)
 
         self.log_box = ctk.CTkTextbox(
@@ -666,7 +707,7 @@ class MusicLibraryApp(ctk.CTk):
 
         ctk.CTkLabel(
             page,
-            text="路径与整理参数设置（切换页面时自动保存生效）",
+            text="路径与整理参数设置（切换开关或离开页面时自动保存生效）",
             font=ctk.CTkFont(family=FONT_FAMILY, size=22, weight="bold"),
         ).grid(row=0, column=0, sticky="w", pady=(0, 12))
 
@@ -676,7 +717,7 @@ class MusicLibraryApp(ctk.CTk):
 
         ctk.CTkLabel(
             scroll,
-            text="一、读取与存储路径（可选择任意盘符目录，支持便携相对路径；读取=存储时自动进入原地刮削模式）",
+            text="一、读取与存储路径（开启「保存到源目录」后只需配置 input，无需配置 library / unmatched）",
             font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
         ).grid(row=0, column=0, columnspan=3, padx=12, pady=(10, 8), sticky="w")
 
@@ -685,30 +726,65 @@ class MusicLibraryApp(ctk.CTk):
         self.var_set_unmatched = tk.StringVar()
         self.var_set_db = tk.StringVar()
 
-        path_rows = [
-            (1, "待整理输入目录 (input)：", self.var_set_input, True),
-            (2, "整理后曲库目录 (library)：", self.var_set_library, True),
-            (3, "未命中归档目录 (unmatched)：", self.var_set_unmatched, True),
-            (4, "SQLite 索引文件 (library.db)：", self.var_set_db, False),
-        ]
-        for row_idx, label, var, is_dir in path_rows:
-            ctk.CTkLabel(scroll, text=label, font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
-                row=row_idx, column=0, padx=(14, 8), pady=6, sticky="w"
-            )
-            ctk.CTkEntry(scroll, textvariable=var, font=ctk.CTkFont(family=FONT_FAMILY, size=12)).grid(
-                row=row_idx, column=1, padx=4, pady=6, sticky="ew"
-            )
-            ctk.CTkButton(
-                scroll,
-                text="选择目录" if is_dir else "选择文件",
-                width=88,
-                font=ctk.CTkFont(family=FONT_FAMILY, size=12),
-                command=lambda v=var, d=is_dir: self._browse_setting_path(v, d),
-            ).grid(row=row_idx, column=2, padx=(4, 14), pady=6)
+        ctk.CTkLabel(scroll, text="待整理输入目录 (input)：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
+            row=1, column=0, padx=(14, 8), pady=6, sticky="w"
+        )
+        ctk.CTkEntry(scroll, textvariable=self.var_set_input, font=ctk.CTkFont(family=FONT_FAMILY, size=12)).grid(
+            row=1, column=1, padx=4, pady=6, sticky="ew"
+        )
+        ctk.CTkButton(
+            scroll,
+            text="选择目录",
+            width=88,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            command=lambda: self._browse_setting_path(self.var_set_input, True),
+        ).grid(row=1, column=2, padx=(4, 14), pady=6)
+
+        ctk.CTkLabel(scroll, text="整理后曲库目录 (library)：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
+            row=2, column=0, padx=(14, 8), pady=6, sticky="w"
+        )
+        self.ent_set_library = ctk.CTkEntry(scroll, textvariable=self.var_set_library, font=ctk.CTkFont(family=FONT_FAMILY, size=12))
+        self.ent_set_library.grid(row=2, column=1, padx=4, pady=6, sticky="ew")
+        self.btn_set_library = ctk.CTkButton(
+            scroll,
+            text="选择目录",
+            width=88,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            command=lambda: self._browse_setting_path(self.var_set_library, True),
+        )
+        self.btn_set_library.grid(row=2, column=2, padx=(4, 14), pady=6)
+
+        ctk.CTkLabel(scroll, text="未命中归档目录 (unmatched)：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
+            row=3, column=0, padx=(14, 8), pady=6, sticky="w"
+        )
+        self.ent_set_unmatched = ctk.CTkEntry(scroll, textvariable=self.var_set_unmatched, font=ctk.CTkFont(family=FONT_FAMILY, size=12))
+        self.ent_set_unmatched.grid(row=3, column=1, padx=4, pady=6, sticky="ew")
+        self.btn_set_unmatched = ctk.CTkButton(
+            scroll,
+            text="选择目录",
+            width=88,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            command=lambda: self._browse_setting_path(self.var_set_unmatched, True),
+        )
+        self.btn_set_unmatched.grid(row=3, column=2, padx=(4, 14), pady=6)
+
+        ctk.CTkLabel(scroll, text="SQLite 索引文件 (library.db)：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
+            row=4, column=0, padx=(14, 8), pady=6, sticky="w"
+        )
+        ctk.CTkEntry(scroll, textvariable=self.var_set_db, font=ctk.CTkFont(family=FONT_FAMILY, size=12)).grid(
+            row=4, column=1, padx=4, pady=6, sticky="ew"
+        )
+        ctk.CTkButton(
+            scroll,
+            text="选择文件",
+            width=88,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            command=lambda: self._browse_setting_path(self.var_set_db, False),
+        ).grid(row=4, column=2, padx=(4, 14), pady=6)
 
         ctk.CTkLabel(
             scroll,
-            text="二、统一命名与目录结构",
+            text="二、统一命名与存储模式",
             font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
         ).grid(row=5, column=0, columnspan=3, padx=12, pady=(18, 8), sticky="w")
 
@@ -737,11 +813,13 @@ class MusicLibraryApp(ctk.CTk):
         )
         self.lbl_naming_preview.grid(row=7, column=1, columnspan=2, padx=(4, 14), pady=(0, 8), sticky="w")
 
-        ctk.CTkLabel(
+        self.sw_save_to_source = ctk.CTkSwitch(
             scroll,
-            text="三、整理行为与元数据参数",
-            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
-        ).grid(row=8, column=0, columnspan=3, padx=12, pady=(16, 8), sticky="w")
+            text="保存到源目录（开启后只需选 input 目录，匹配的 .lrc / .json / .jpg 直接保存至歌曲原所在文件夹）",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+            command=self._auto_save_switch_change,
+        )
+        self.sw_save_to_source.grid(row=8, column=0, columnspan=3, padx=14, pady=6, sticky="w")
 
         self.sw_recursive_scan = ctk.CTkSwitch(
             scroll,
@@ -753,27 +831,57 @@ class MusicLibraryApp(ctk.CTk):
 
         self.sw_per_song = ctk.CTkSwitch(
             scroll,
-            text="每首歌创建独立子文件夹（关闭则所有歌曲、同名 .lrc 与 .json 平铺在曲库根目录）",
+            text="每首歌创建独立子文件夹（仅在未开启「保存到源目录」时生效）",
             font=ctk.CTkFont(family=FONT_FAMILY, size=13),
             command=self._auto_save_switch_change,
         )
         self.sw_per_song.grid(row=10, column=0, columnspan=3, padx=14, pady=6, sticky="w")
 
+        ctk.CTkLabel(
+            scroll,
+            text="三、时长匹配校验与元数据参数",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
+        ).grid(row=11, column=0, columnspan=3, padx=12, pady=(16, 8), sticky="w")
+
+        self.sw_verify_duration = ctk.CTkSwitch(
+            scroll,
+            text="校验歌曲与歌词时长（对比本地音频时长、音源时长与 LRC 时间轴，防止剪辑版/Live版/同名歌错配）",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+            command=self._auto_save_switch_change,
+        )
+        self.sw_verify_duration.grid(row=12, column=0, columnspan=3, padx=14, pady=6, sticky="w")
+
+        ctk.CTkLabel(scroll, text="允许最大时长误差（秒）：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
+            row=13, column=0, padx=(14, 8), pady=6, sticky="w"
+        )
+        dur_row = ctk.CTkFrame(scroll, fg_color="transparent")
+        dur_row.grid(row=13, column=1, columnspan=2, padx=4, pady=6, sticky="w")
+        self.var_max_dur_diff = tk.StringVar()
+        ctk.CTkEntry(dur_row, textvariable=self.var_max_dur_diff, width=100, font=ctk.CTkFont(family=FONT_FAMILY, size=12)).pack(
+            side="left", padx=(0, 10)
+        )
+        ctk.CTkLabel(
+            dur_row,
+            text="推荐 8 ~ 15 秒（兼容不同平台尾奏静音差异，同时拦截剪辑片段与现场版）",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+            text_color=("gray40", "gray65"),
+        ).pack(side="left")
+
         self.sw_move_source = ctk.CTkSwitch(
             scroll,
-            text="入库后移动原文件（关闭则为复制，保留 input 中的原文件）",
+            text="整理时重命名/移动原音频文件（关闭则保留旧文件名原文件并额外生成新文件）",
             font=ctk.CTkFont(family=FONT_FAMILY, size=13),
             command=self._auto_save_switch_change,
         )
-        self.sw_move_source.grid(row=11, column=0, columnspan=3, padx=14, pady=6, sticky="w")
+        self.sw_move_source.grid(row=14, column=0, columnspan=3, padx=14, pady=6, sticky="w")
 
         self.sw_move_unmatched = ctk.CTkSwitch(
             scroll,
-            text="未命中音源的歌曲自动移至 unmatched 目录（断网时会自动保护不移动）",
+            text="未命中音源的歌曲自动移至 unmatched 目录（源目录模式下自动保留在原位不移动）",
             font=ctk.CTkFont(family=FONT_FAMILY, size=13),
             command=self._auto_save_switch_change,
         )
-        self.sw_move_unmatched.grid(row=12, column=0, columnspan=3, padx=14, pady=6, sticky="w")
+        self.sw_move_unmatched.grid(row=15, column=0, columnspan=3, padx=14, pady=6, sticky="w")
 
         self.sw_write_tags = ctk.CTkSwitch(
             scroll,
@@ -781,18 +889,18 @@ class MusicLibraryApp(ctk.CTk):
             font=ctk.CTkFont(family=FONT_FAMILY, size=13),
             command=self._auto_save_switch_change,
         )
-        self.sw_write_tags.grid(row=13, column=0, columnspan=3, padx=14, pady=6, sticky="w")
+        self.sw_write_tags.grid(row=16, column=0, columnspan=3, padx=14, pady=6, sticky="w")
 
         self.sw_save_cover = ctk.CTkSwitch(
             scroll,
-            text="在歌曲目录额外保存一份同名独立封面图片（<歌名>.jpg）",
+            text="额外保存一份同名独立封面图片（<歌名>.jpg）",
             font=ctk.CTkFont(family=FONT_FAMILY, size=13),
             command=self._auto_save_switch_change,
         )
-        self.sw_save_cover.grid(row=14, column=0, columnspan=3, padx=14, pady=6, sticky="w")
+        self.sw_save_cover.grid(row=17, column=0, columnspan=3, padx=14, pady=6, sticky="w")
 
         ctk.CTkLabel(scroll, text="同名歌曲冲突策略：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
-            row=15, column=0, padx=(14, 8), pady=8, sticky="w"
+            row=18, column=0, padx=(14, 8), pady=8, sticky="w"
         )
         self.opt_conflict = ctk.CTkOptionMenu(
             scroll,
@@ -800,22 +908,22 @@ class MusicLibraryApp(ctk.CTk):
             font=ctk.CTkFont(family=FONT_FAMILY, size=12),
             command=lambda _v: self._auto_save_switch_change(),
         )
-        self.opt_conflict.grid(row=15, column=1, columnspan=2, padx=(4, 14), pady=8, sticky="ew")
+        self.opt_conflict.grid(row=18, column=1, columnspan=2, padx=(4, 14), pady=8, sticky="ew")
 
         ctk.CTkLabel(scroll, text="联网检索间隔（秒）：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
-            row=16, column=0, padx=(14, 8), pady=8, sticky="w"
+            row=19, column=0, padx=(14, 8), pady=8, sticky="w"
         )
         self.var_delay = tk.StringVar()
-        ctk.CTkEntry(scroll, textvariable=self.var_delay, width=120, font=ctk.CTkFont(family=FONT_FAMILY, size=12)).grid(
-            row=16, column=1, padx=4, pady=8, sticky="w"
+        ctk.CTkEntry(scroll, textvariable=self.var_delay, width=100, font=ctk.CTkFont(family=FONT_FAMILY, size=12)).grid(
+            row=19, column=1, padx=4, pady=8, sticky="w"
         )
 
         ctk.CTkLabel(scroll, text="支持的音频后缀：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
-            row=17, column=0, padx=(14, 8), pady=8, sticky="w"
+            row=20, column=0, padx=(14, 8), pady=8, sticky="w"
         )
         self.var_exts = tk.StringVar()
         ctk.CTkEntry(scroll, textvariable=self.var_exts, font=ctk.CTkFont(family=FONT_FAMILY, size=12)).grid(
-            row=17, column=1, columnspan=2, padx=(4, 14), pady=8, sticky="ew"
+            row=20, column=1, columnspan=2, padx=(4, 14), pady=8, sticky="ew"
         )
 
         save_bar = ctk.CTkFrame(page, fg_color="transparent")
@@ -842,7 +950,7 @@ class MusicLibraryApp(ctk.CTk):
         ).pack(side="left")
 
     # ==========================================================================
-    # 配置同步与主题样式
+    # 配置同步、源目录模式 UI 置灰联动与主题样式
     # ==========================================================================
     def _apply_treeview_theme(self) -> None:
         mode = ctk.get_appearance_mode()
@@ -891,6 +999,31 @@ class MusicLibraryApp(ctk.CTk):
         save_config(self.cfg, self.cfg_path)
         self._apply_treeview_theme()
 
+    def _update_source_dir_ui_state(self) -> None:
+        """当开启「保存到源目录」时，自动置灰无需配置的存储目录与子文件夹选项。"""
+        in_source_mode = bool(self.cfg.get("organize", {}).get("save_to_source_dir", False))
+        lib_state = "disabled" if in_source_mode else "normal"
+
+        self.ent_org_library.configure(state="normal")
+        if in_source_mode:
+            self.var_org_library.set(SOURCE_DIR_MODE_HINT)
+        else:
+            lib_disp = str(resolve_app_path(self.cfg.get("paths", {}).get("library", "library"), self.app_dir))
+            self._last_org_library_display = lib_disp
+            self.var_org_library.set(lib_disp)
+        self.ent_org_library.configure(state=lib_state)
+
+        self.btn_org_lib_pick.configure(state=lib_state)
+        self.btn_org_lib_open.configure(state=lib_state)
+        self.chk_org_per_song.configure(state=lib_state)
+
+        self.ent_set_library.configure(state=lib_state)
+        self.btn_set_library.configure(state=lib_state)
+        self.ent_set_unmatched.configure(state=lib_state)
+        self.btn_set_unmatched.configure(state=lib_state)
+        self.sw_per_song.configure(state=lib_state)
+        self.sw_move_unmatched.configure(state=lib_state)
+
     def _load_settings_into_ui(self) -> None:
         self._loading_ui = True
         try:
@@ -906,17 +1039,30 @@ class MusicLibraryApp(ctk.CTk):
             self.cmb_pattern.set(naming.get("pattern", "{artist} - {title}"))
             self._update_naming_preview()
 
+            src_mode = bool(org.get("save_to_source_dir", False))
             rec_val = bool(org.get("recursive_scan", True))
             per_val = bool(naming.get("per_song_folder", True))
+            cov_val = bool(org.get("save_cover_file", False))
+            dur_val = bool(org.get("verify_duration", True))
+
+            self._set_switch(self.sw_save_to_source, src_mode)
+            self.var_org_save_source.set(src_mode)
+
             self._set_switch(self.sw_recursive_scan, rec_val)
             self.var_org_recursive.set(rec_val)
+
             self._set_switch(self.sw_per_song, per_val)
             self.var_org_per_song.set(per_val)
+
+            self._set_switch(self.sw_verify_duration, dur_val)
+            self.var_org_verify_dur.set(dur_val)
+            self.var_max_dur_diff.set(str(org.get("max_duration_diff_sec", 10.0)))
 
             self._set_switch(self.sw_move_source, bool(org.get("move_source", True)))
             self._set_switch(self.sw_move_unmatched, bool(org.get("move_unmatched", True)))
             self._set_switch(self.sw_write_tags, bool(org.get("write_audio_tags", True)))
-            self._set_switch(self.sw_save_cover, bool(org.get("save_cover_file", False)))
+            self._set_switch(self.sw_save_cover, cov_val)
+            self.var_org_save_cover.set(cov_val)
 
             conflict_key = str(org.get("conflict_policy", "skip")).lower()
             default_disp = list(CONFLICT_DISPLAY_TO_KEY.keys())[0]
@@ -937,20 +1083,17 @@ class MusicLibraryApp(ctk.CTk):
             sw.deselect()
 
     def _sync_organize_path_labels(self) -> None:
-        """在首页展示解析后的直观完整路径，同时记录快照以便仅在用户手动编辑时才写回配置，保留便携相对路径。"""
         paths = self.cfg.get("paths", {})
         inp_disp = str(resolve_app_path(paths.get("input", "input"), self.app_dir))
-        lib_disp = str(resolve_app_path(paths.get("library", "library"), self.app_dir))
         self._last_org_input_display = inp_disp
-        self._last_org_library_display = lib_disp
         self.var_org_input.set(inp_disp)
-        self.var_org_library.set(lib_disp)
+        self._update_source_dir_ui_state()
 
     def _update_naming_preview(self) -> None:
         sample = SongMetadata(title="街角的晚风", artist="陈小春", album="街角的晚风", release_year="2025")
         pat = self.cmb_pattern.get().strip() or "{artist} - {title}"
         preview = format_unified_name(pat, sample)
-        self.lbl_naming_preview.configure(text=f"命名预览：{preview}.mp3  +  {preview}.lrc  +  {preview}.json")
+        self.lbl_naming_preview.configure(text=f"命名预览：{preview}.mp3  +  {preview}.lrc  +  {preview}.json  (+ {preview}.jpg)")
 
     def _browse_setting_path(self, var: tk.StringVar, is_dir: bool) -> None:
         current = resolve_app_path(var.get() or ".", self.app_dir)
@@ -992,7 +1135,6 @@ class MusicLibraryApp(ctk.CTk):
         os.startfile(str(p))
 
     def _auto_save_switch_change(self) -> None:
-        """设置页开关或下拉框变动时立即同步保存，防止切换页面后丢失。"""
         if self._loading_ui:
             return
         self._collect_settings_ui_to_cfg(show_dialog=False)
@@ -1008,30 +1150,53 @@ class MusicLibraryApp(ctk.CTk):
                 return False
             delay_val = float(self.cfg.get("organize", {}).get("request_delay_sec", 0.35))
 
+        try:
+            max_dur_val = float(self.var_max_dur_diff.get().strip())
+            if max_dur_val < 1:
+                raise ValueError
+        except ValueError:
+            if show_dialog:
+                messagebox.showerror("参数错误", "允许最大时长误差必须为大于等于 1 的数字（例如 10）。")
+                return False
+            max_dur_val = float(self.cfg.get("organize", {}).get("max_duration_diff_sec", 10.0))
+
         raw_exts = [e.strip().lower() for e in self.var_exts.get().replace("，", ",").split(",") if e.strip()]
         clean_exts = [e if e.startswith(".") else f".{e}" for e in raw_exts] or [".mp3", ".flac", ".wav", ".m4a"]
 
         self.cfg["paths"]["input"] = self.var_set_input.get().strip() or "input"
-        self.cfg["paths"]["library"] = self.var_set_library.get().strip() or "library"
-        self.cfg["paths"]["unmatched"] = self.var_set_unmatched.get().strip() or "unmatched"
+        # 在源目录模式下输入框被禁用，仅使用 var_set_library 中的已存值
+        if self.var_set_library.get().strip():
+            self.cfg["paths"]["library"] = self.var_set_library.get().strip()
+        if self.var_set_unmatched.get().strip():
+            self.cfg["paths"]["unmatched"] = self.var_set_unmatched.get().strip()
         self.cfg["paths"]["database"] = self.var_set_db.get().strip() or "library.db"
 
+        src_mode = bool(self.sw_save_to_source.get())
         per_val = bool(self.sw_per_song.get())
         rec_val = bool(self.sw_recursive_scan.get())
+        cov_val = bool(self.sw_save_cover.get())
+        dur_val = bool(self.sw_verify_duration.get())
 
         self.cfg["naming"]["pattern"] = self.cmb_pattern.get().strip() or "{artist} - {title}"
         self.cfg["naming"]["per_song_folder"] = per_val
-        self.var_org_per_song.set(per_val)
 
+        self.cfg["organize"]["save_to_source_dir"] = src_mode
         self.cfg["organize"]["recursive_scan"] = rec_val
-        self.var_org_recursive.set(rec_val)
+        self.cfg["organize"]["verify_duration"] = dur_val
+        self.cfg["organize"]["max_duration_diff_sec"] = max_dur_val
         self.cfg["organize"]["move_source"] = bool(self.sw_move_source.get())
         self.cfg["organize"]["move_unmatched"] = bool(self.sw_move_unmatched.get())
         self.cfg["organize"]["write_audio_tags"] = bool(self.sw_write_tags.get())
-        self.cfg["organize"]["save_cover_file"] = bool(self.sw_save_cover.get())
+        self.cfg["organize"]["save_cover_file"] = cov_val
         self.cfg["organize"]["conflict_policy"] = CONFLICT_DISPLAY_TO_KEY.get(self.opt_conflict.get(), "skip")
         self.cfg["organize"]["request_delay_sec"] = delay_val
         self.cfg["organize"]["supported_extensions"] = clean_exts
+
+        self.var_org_save_source.set(src_mode)
+        self.var_org_per_song.set(per_val)
+        self.var_org_recursive.set(rec_val)
+        self.var_org_save_cover.set(cov_val)
+        self.var_org_verify_dur.set(dur_val)
 
         save_config(self.cfg, self.cfg_path)
         self._sync_organize_path_labels()
@@ -1066,30 +1231,38 @@ class MusicLibraryApp(ctk.CTk):
         self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
 
-    def _on_toggle_quick_recursive(self) -> None:
-        val = bool(self.var_org_recursive.get())
-        self.cfg.setdefault("organize", {})["recursive_scan"] = val
-        self._loading_ui = True
-        self._set_switch(self.sw_recursive_scan, val)
-        self._loading_ui = False
-        save_config(self.cfg, self.cfg_path)
+    def _on_toggle_quick_options(self) -> None:
+        """首页 5 个快捷复选框变动时，立即同步至设置页控件并持久化写入 config.yaml。"""
+        src_mode = bool(self.var_org_save_source.get())
+        rec_val = bool(self.var_org_recursive.get())
+        per_val = bool(self.var_org_per_song.get())
+        cov_val = bool(self.var_org_save_cover.get())
+        dur_val = bool(self.var_org_verify_dur.get())
 
-    def _on_toggle_quick_per_song(self) -> None:
-        val = bool(self.var_org_per_song.get())
-        self.cfg.setdefault("naming", {})["per_song_folder"] = val
+        org = self.cfg.setdefault("organize", {})
+        org["save_to_source_dir"] = src_mode
+        org["recursive_scan"] = rec_val
+        org["save_cover_file"] = cov_val
+        org["verify_duration"] = dur_val
+        self.cfg.setdefault("naming", {})["per_song_folder"] = per_val
+
         self._loading_ui = True
-        self._set_switch(self.sw_per_song, val)
-        self._loading_ui = False
+        try:
+            self._set_switch(self.sw_save_to_source, src_mode)
+            self._set_switch(self.sw_recursive_scan, rec_val)
+            self._set_switch(self.sw_per_song, per_val)
+            self._set_switch(self.sw_save_cover, cov_val)
+            self._set_switch(self.sw_verify_duration, dur_val)
+        finally:
+            self._loading_ui = False
+
         save_config(self.cfg, self.cfg_path)
+        self._update_source_dir_ui_state()
 
     def _sync_quick_paths_before_run(self) -> None:
-        """
-        仅当用户在首页路径输入框里真正手动编辑了文本时才写回配置；
-        如果只是展示默认相对路径的解析值，绝不篡改 config.yaml 里的相对路径（保证便携性），
-        也绝不反向重置设置页上的开关状态！
-        """
         inp = self.var_org_input.get().strip()
         lib = self.var_org_library.get().strip()
+        in_source_mode = bool(self.cfg.get("organize", {}).get("save_to_source_dir", False))
         changed = False
 
         if inp and inp != self._last_org_input_display:
@@ -1098,7 +1271,7 @@ class MusicLibraryApp(ctk.CTk):
             self.var_set_input.set(norm_inp)
             changed = True
 
-        if lib and lib != self._last_org_library_display:
+        if (not in_source_mode) and lib and lib != SOURCE_DIR_MODE_HINT and lib != self._last_org_library_display:
             norm_lib = lib.replace("\\", "/")
             self.cfg["paths"]["library"] = norm_lib
             self.var_set_library.set(norm_lib)
@@ -1161,7 +1334,7 @@ class MusicLibraryApp(ctk.CTk):
         def worker() -> None:
             ok_sum = skip_sum = miss_sum = err_sum = 0
             total = len(file_list)
-            self.ui_queue.put(("log", ("info", f"已选择 {total} 首指定歌曲，开始逐首匹配入库（保留原文件）...")))
+            self.ui_queue.put(("log", ("info", f"已选择 {total} 首指定歌曲，开始逐首匹配入库...")))
             for idx, fp in enumerate(file_list, start=1):
                 if self.stop_event.is_set():
                     self.ui_queue.put(("log", ("warn", f"已停止，已完成 {idx - 1}/{total} 首。")))
@@ -1228,7 +1401,7 @@ class MusicLibraryApp(ctk.CTk):
                     er_c = payload.get("errors", 0)
                     if payload.get("total", 0) > 0:
                         self.lbl_progress.configure(
-                            text=f"整理完成：成功 {ok_c} 首 | 跳过/已同步 {sk_c} 首 | 未命中 {ms_c} 首 | 异常 {er_c} 首"
+                            text=f"整理完成：成功 {ok_c} 首 | 跳过/已同步 {sk_c} 首 | 未命中/时长拦截 {ms_c} 首 | 异常 {er_c} 首"
                         )
         except queue.Empty:
             pass
@@ -1239,8 +1412,10 @@ class MusicLibraryApp(ctk.CTk):
     # ==========================================================================
     def _get_db_and_lib_paths(self) -> tuple[Path, Path]:
         paths = self.cfg.get("paths", {})
+        org = self.cfg.get("organize", {})
         db_path = resolve_app_path(paths.get("database", "library.db"), self.app_dir)
-        lib_path = resolve_app_path(paths.get("library", "library"), self.app_dir)
+        active_lib_raw = paths.get("input", "input") if org.get("save_to_source_dir") else paths.get("library", "library")
+        lib_path = resolve_app_path(active_lib_raw, self.app_dir)
         return db_path, lib_path
 
     def _refresh_sidebar_stats(self) -> None:
@@ -1496,7 +1671,7 @@ class MusicLibraryApp(ctk.CTk):
         self._refresh_sidebar_stats()
         self._refresh_search_styles()
         self._run_search()
-        messagebox.showinfo("索引重建完成", f"已扫描曲库目录并收录 {cnt} 首歌曲（无 JSON 的音频也已自动从内嵌标签收录）。")
+        messagebox.showinfo("索引重建完成", f"已扫描目录：\n{lib_path}\n共收录 {cnt} 首歌曲。")
 
     def _clean_stale_records(self) -> None:
         db_path, _ = self._get_db_and_lib_paths()

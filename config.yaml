@@ -23,7 +23,10 @@ organize:
     - ".ogg"
     - ".opus"
   recursive_scan: true    # true: 递归扫描 input 下所有层级子文件夹中的歌曲
-  move_source: true       # true: 入库后移动原文件；false: 复制保留原文件
+  save_to_source_dir: false # true: 直接在每首歌原所在文件夹重命名并保存 .lrc/.json/.jpg（无需配置 library 目录）
+  verify_duration: true   # true: 匹配歌曲与歌词时校验音频时长，防止剪辑版/Live版/同名异曲错配歌词
+  max_duration_diff_sec: 10.0 # 允许的最大时长误差秒数（默认 10 秒）
+  move_source: true       # true: 入库后移动/重命名原文件；false: 复制保留原文件
   move_unmatched: true    # 未命中时移动到 unmatched/
   conflict_policy: "skip" # 同名冲突策略：skip（跳过）/ overwrite（覆盖）/ rename（追加时间戳）
   request_delay_sec: 0.35 # 联网检索间隔秒数

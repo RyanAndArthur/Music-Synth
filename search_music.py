@@ -38,8 +38,10 @@ def load_paths(config_path: Path) -> tuple[Path, Path]:
     app_dir = get_app_dir()
     cfg, _ = load_or_init_config(config_path if config_path.is_file() else (app_dir / "config.yaml"))
     paths = cfg.get("paths") or {}
+    org = cfg.get("organize") or {}
     db_path = resolve_app_path(paths.get("database", "library.db"), app_dir)
-    lib_path = resolve_app_path(paths.get("library", "library"), app_dir)
+    active_lib_raw = paths.get("input", "input") if org.get("save_to_source_dir") else paths.get("library", "library")
+    lib_path = resolve_app_path(active_lib_raw, app_dir)
     return db_path, lib_path
 
 

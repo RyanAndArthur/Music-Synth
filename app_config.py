@@ -26,6 +26,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "organize": {
         "supported_extensions": [".mp3", ".flac", ".wav", ".m4a", ".ogg", ".opus"],
         "recursive_scan": True,
+        "save_to_source_dir": False,
+        "verify_duration": True,
+        "max_duration_diff_sec": 10.0,
         "move_source": True,
         "move_unmatched": True,
         "conflict_policy": "skip",
