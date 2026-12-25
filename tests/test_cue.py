@@ -127,7 +127,9 @@ class CueTests(unittest.TestCase):
         originals = {p: p.read_bytes() for p in (src, self.sheet)}
         result = self.batch()
         self.assertEqual((result["total"], result["ok"], result["cue_tracks"]), (2, 2, 2), self.log)
-        self.assertEqual([c.kwargs["local_duration_ms"] for c in self.query.call_args_list], [1013, 987])
+        self.assertCountEqual([(c.kwargs["tag_title"], c.kwargs["local_duration_ms"])
+                               for c in self.query.call_args_list], [("开场", 1013), ("终曲", 987)])
+        self.assertEqual([row["name"] for row in result["rows"]], ["合唱团 - 开场", "小明 - 终曲"])
         for i, (artist, title, samples) in enumerate([("合唱团", "开场", 44688), ("小明", "终曲", 43512)], 1):
             out = self.out / artist / f"{artist} - {title}.flac"
             tags = FLAC(out)

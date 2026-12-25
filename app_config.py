@@ -15,6 +15,9 @@ import yaml
 from audio_tags import AUDIO_EXTS, LEGACY_EXTS
 from audio_tools import DEFAULT_BITRATE
 
+DEFAULT_SCRAPE_WORKERS = 12
+MAX_SCRAPE_WORKERS = 16
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "paths": {
         "input": "input",
@@ -39,6 +42,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "move_source": True,
         "move_unmatched": True,
         "conflict_policy": "skip",
+        "scrape_workers": DEFAULT_SCRAPE_WORKERS,
         "request_delay_sec": 0.35,
         "write_audio_tags": True,
         "save_cover_file": False,

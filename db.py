@@ -45,6 +45,8 @@ CREATE INDEX IF NOT EXISTS idx_songs_title ON songs(title);
 CREATE INDEX IF NOT EXISTS idx_songs_artist ON songs(artist);
 CREATE INDEX IF NOT EXISTS idx_songs_styles ON songs(styles_text);
 CREATE INDEX IF NOT EXISTS idx_songs_unified ON songs(unified_name);
+-- upsert_song 要按路径忽略大小写查重。原始 audio_path 唯一索引无法用于 LOWER()。
+CREATE INDEX IF NOT EXISTS idx_songs_audio_lower ON songs(LOWER(audio_path));
 """
 
 
@@ -127,7 +129,9 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     _migrate_v100_if_needed(conn)
-    conn.executescript(SCHEMA_SQL)
+    # executescript 不自动开启事务。新建曲库只提交一次，已有完整索引时无需写锁。
+    with conn:
+        conn.executescript("BEGIN DEFERRED;\n" + SCHEMA_SQL)
     return conn
 
 

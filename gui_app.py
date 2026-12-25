@@ -28,6 +28,8 @@ from PIL import Image
 import ui_theme as ui
 from app_config import (
     DEFAULT_CONFIG,
+    DEFAULT_SCRAPE_WORKERS,
+    MAX_SCRAPE_WORKERS,
     get_app_dir,
     load_or_init_config,
     resolve_app_path,
@@ -864,7 +866,7 @@ class MusicLibraryApp(ctk.CTk):
         )
         self.opt_conflict.grid(row=22, column=1, columnspan=2, padx=(4, 14), pady=8, sticky="ew")
 
-        ctk.CTkLabel(scroll, text="联网检索间隔（秒）：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
+        ctk.CTkLabel(scroll, text="每路检索间隔（秒）：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
             row=23, column=0, padx=(14, 8), pady=8, sticky="w"
         )
         self.var_delay = tk.StringVar()
@@ -872,12 +874,24 @@ class MusicLibraryApp(ctk.CTk):
             row=23, column=1, padx=4, pady=8, sticky="w"
         )
 
-        ctk.CTkLabel(scroll, text="支持的音频后缀：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
+        ctk.CTkLabel(scroll, text="同时刮削歌曲数：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
             row=24, column=0, padx=(14, 8), pady=8, sticky="w"
+        )
+        self.opt_workers = ctk.CTkOptionMenu(
+            scroll, width=100, values=[str(i) for i in range(1, MAX_SCRAPE_WORKERS + 1)],
+            command=lambda _v: self._auto_save_switch_change(),
+        )
+        self.opt_workers.grid(row=24, column=1, padx=4, pady=8, sticky="w")
+        ctk.CTkLabel(scroll, text="遇到限流时请调低，设为 1 可逐首检索。").grid(
+            row=24, column=2, padx=(4, 14), pady=8, sticky="w"
+        )
+
+        ctk.CTkLabel(scroll, text="支持的音频后缀：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
+            row=25, column=0, padx=(14, 8), pady=8, sticky="w"
         )
         self.var_exts = tk.StringVar()
         ctk.CTkEntry(scroll, textvariable=self.var_exts, font=ctk.CTkFont(family=FONT_FAMILY, size=12)).grid(
-            row=24, column=1, columnspan=2, padx=(4, 14), pady=8, sticky="ew"
+            row=25, column=1, columnspan=2, padx=(4, 14), pady=8, sticky="ew"
         )
 
         save_bar = ctk.CTkFrame(page, fg_color="transparent")
@@ -1004,6 +1018,10 @@ class MusicLibraryApp(ctk.CTk):
             default_disp = list(CONFLICT_DISPLAY_TO_KEY.keys())[0]
             self.opt_conflict.set(CONFLICT_KEY_TO_DISPLAY.get(conflict_key, default_disp))
             self.var_delay.set(str(org.get("request_delay_sec", 0.35)))
+            workers = org.get("scrape_workers")
+            if type(workers) is not int or not 1 <= workers <= MAX_SCRAPE_WORKERS:
+                workers = DEFAULT_SCRAPE_WORKERS
+            self.opt_workers.set(str(workers))
             exts = org.get("supported_extensions") or AUDIO_EXTS
             self.var_exts.set(", ".join(exts))
 
@@ -1117,6 +1135,7 @@ class MusicLibraryApp(ctk.CTk):
         self.cfg["organize"]["write_audio_tags"] = bool(self.sw_write_tags.get())
         self.cfg["organize"]["conflict_policy"] = CONFLICT_DISPLAY_TO_KEY.get(self.opt_conflict.get(), "skip")
         self.cfg["organize"]["request_delay_sec"] = delay_val
+        self.cfg["organize"]["scrape_workers"] = int(self.opt_workers.get())
         self.cfg["organize"]["supported_extensions"] = clean_exts
 
         save_config(self.cfg, self.cfg_path)

@@ -18,6 +18,16 @@
 ### 方式一：直接使用绿色版 EXE（推荐）
 从 [GitHub Releases](https://github.com/RyanAndArthur/Music-Synth/releases/latest) 下载最新版的 `MusicLibrary_vX.Y.Z.exe`，放到可写目录直接双击运行即可。Windows x64 版已内置 FFmpeg 和 FFprobe，使用时只需这一个 EXE。
 
+### 批量刮削速度
+
+在「偏好设置 → 同时刮削歌曲数」中选择 1～16。默认同时检索 **12 首**，设为 1 可逐首检索。旧配置没有该选项时也使用 12。命令行可用 `python organize_music.py --workers 4` 临时调整，或在 `config.yaml` 的 `organize` 分组中修改 `scrape_workers`。
+
+- 每首歌沿用原有的音源顺序、匹配评分、歌曲时长和歌词时间轴校验。多首歌可同时查资料和下载封面，同一批次内复用近期相同网址的封面。文件写入、重名处理和索引更新仍按扫描顺序执行。
+- `request_delay_sec` 现在控制每个工作线程查完一首到开始下一首的间隔，默认 0.35 秒。并发数越高，总请求频率越高。遇到 HTTP 429 时程序会暂缓访问对应站点，若频繁出现，可将并发数调到 2～4 或增加间隔。
+- 点击「停止」后不再开始新的检索，正在写入的歌曲会完成处理。未写入的预取结果会丢弃，已发出的网络请求可能需要等到返回或超时。转码和 CUE 分轨仍逐首执行。
+
+开发者可以运行 `python tools/benchmark_scrape.py --workers 1` 和 `python tools/benchmark_scrape.py --workers 12` 对比速度。脚本使用 48 首临时静音 WAV，每首模拟 6 次 HTTP 请求，每次延迟 40 毫秒，实际写入并核对音频标签、歌词、封面、JSON 和 SQLite 记录。测试不访问在线音源或本地曲库。实际速度取决于音源响应、限流、文件大小和磁盘性能。
+
 ### 支持的音频格式
 
 | 类型 | 文件后缀 | 主要标签 |
@@ -136,6 +146,7 @@ music-library-tool/
 ├── ui_theme.py         # 黑金主题与窗口图标
 ├── assets/MusicLibrary.ico  # 多尺寸 Windows 图标
 ├── organize_music.py   # 多源联网检索、递归扫描、标签写入与统一命名引擎
+├── scrape_pool.py      # 批量并发检索、站点限流退避及封面复用
 ├── audio_tools.py      # 音轨检测、分轨转码与归档校验
 ├── audio_tags.py       # 音频格式、标签和封面
 ├── cue_sheet.py        # CUE 解析与分轨边界计算
