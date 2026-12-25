@@ -8,6 +8,17 @@ import db
 
 
 class SongIndexTests(unittest.TestCase):
+    def test_unchanged_record_is_not_rewritten(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            record = {"audio_path": root / "sample.mp3", "title": "Sample", "added_at": "2026-01-02"}
+            with closing(db.connect_db(root / "library.db")) as conn:
+                db.upsert_song(conn, record)
+                before = conn.total_changes
+                db.upsert_song(conn, record, commit=False)
+                self.assertEqual(conn.total_changes, before)
+                self.assertFalse(conn.in_transaction)
+
     def test_legacy_migration_then_read_while_writer_active(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "library.db"

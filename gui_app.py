@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+from itertools import groupby
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
@@ -1161,9 +1162,13 @@ class MusicLibraryApp(ctk.CTk):
     # 整理入库后台线程
     # ==========================================================================
     def _append_log(self, level: str, text: str) -> None:
+        self._append_logs([(level, text)])
+
+    def _append_logs(self, logs: list[tuple[str, str]]) -> None:
         self.log_box.configure(state="normal")
         self.log_empty.grid_remove()
-        self.log_box.insert("end", text + "\n", level)
+        for level, lines in groupby(logs, key=lambda row: row[0]):
+            self.log_box.insert("end", "".join(text + "\n" for _, text in lines), level)
         self.log_box.see("end")
         self.log_box.configure(state="disabled")
 
@@ -1281,44 +1286,54 @@ class MusicLibraryApp(ctk.CTk):
             self.lbl_progress.configure(text="正在等待当前歌曲完成后安全停止...")
 
     def _poll_ui_queue(self) -> None:
-        try:
-            while True:
+        # 大量本地命中时分批让出主线程，保留全部日志，每批只刷新一次进度。
+        logs = []
+        progress = done = None
+        for _ in range(256):
+            try:
                 kind, payload = self.ui_queue.get_nowait()
-                if kind == "log":
-                    lv, msg = payload
-                    self._append_log(lv, msg)
-                elif kind == "progress":
-                    cur, tot, name = payload
-                    if tot > 0:
-                        self.progress_bar.set(cur / tot)
-                        self.lbl_percent.configure(text=f"{cur / tot:.0%}")
-                        if not self.stop_event.is_set():
-                            display = name if len(name) <= 38 else name[:30] + "…" + name[-7:]
-                            self.lbl_progress.configure(text=f"{cur} / {tot}    {display}")
-                    else:
-                        self.progress_bar.set(0.0)
-                        self.lbl_progress.configure(text="输入目录暂无可处理的音频文件。")
-                elif kind == "done":
-                    self._set_running_state(False)
-                    self._refresh_sidebar_stats()
-                    self._refresh_search_styles()
-                    ok_c = payload.get("ok", 0)
-                    sk_c = payload.get("skipped", 0)
-                    ms_c = payload.get("missed", 0)
-                    er_c = payload.get("errors", 0)
-                    if payload.get("stopped"):
-                        self.lbl_progress.configure(text="整理已停止")
-                    elif payload.get("total", 0) > 0:
-                        self.progress_bar.set(1.0)
-                        self.lbl_percent.configure(text="100%")
-                        self.lbl_progress.configure(
-                            text=f"整理完成    成功 {ok_c}    跳过或同步 {sk_c}    未匹配 {ms_c}    异常 {er_c}"
-                        )
-                    else:
-                        self.lbl_progress.configure(text="整理失败，请查看日志" if er_c else "没有找到可整理的歌曲")
-        except queue.Empty:
-            pass
-        self.after(100, self._poll_ui_queue)
+            except queue.Empty:
+                break
+            if kind == "log":
+                logs.append(payload)
+            elif kind == "progress":
+                progress = payload
+            elif kind == "done":
+                done = payload
+                break
+
+        if logs:
+            self._append_logs(logs)
+        if progress is not None and (done is None or done.get("stopped")):
+            cur, tot, name = progress
+            if tot > 0:
+                self.progress_bar.set(cur / tot)
+                self.lbl_percent.configure(text=f"{cur / tot:.0%}")
+                if not self.stop_event.is_set():
+                    display = name if len(name) <= 38 else name[:30] + "…" + name[-7:]
+                    self.lbl_progress.configure(text=f"{cur} / {tot}    {display}")
+            else:
+                self.progress_bar.set(0.0)
+                self.lbl_progress.configure(text="输入目录暂无可处理的音频文件。")
+        if done is not None:
+            self._set_running_state(False)
+            self._refresh_sidebar_stats()
+            self._refresh_search_styles()
+            ok_c = done.get("ok", 0)
+            sk_c = done.get("skipped", 0)
+            ms_c = done.get("missed", 0)
+            er_c = done.get("errors", 0)
+            if done.get("stopped"):
+                self.lbl_progress.configure(text="整理已停止")
+            elif done.get("total", 0) > 0:
+                self.progress_bar.set(1.0)
+                self.lbl_percent.configure(text="100%")
+                self.lbl_progress.configure(
+                    text=f"整理完成    成功 {ok_c}    跳过或同步 {sk_c}    未匹配 {ms_c}    异常 {er_c}"
+                )
+            else:
+                self.lbl_progress.configure(text="整理失败，请查看日志" if er_c else "没有找到可整理的歌曲")
+        self.after(100 if self.ui_queue.empty() else 5, self._poll_ui_queue)
 
     # ==========================================================================
     # 曲库检索、详情与管理

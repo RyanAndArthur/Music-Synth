@@ -22,6 +22,13 @@ class ScrapeSession(requests.Session):
         self.pool = pool
         self.ready_at = ready_at
         self.limited_hosts: set[str | None] = set()
+        self.started = False
+
+    def begin_lookup(self) -> None:
+        """本地查重不必排队，也不改变前一次联网检索留下的等待时间。"""
+        if self.pool.stop.wait(max(0, self.ready_at - time.monotonic())):
+            raise CancelledError
+        self.started = True
 
     def get(self, url, **kwargs):
         host = urlsplit(url).hostname
@@ -70,13 +77,15 @@ class ScrapePool:
                 session = ScrapeSession(self, time.monotonic() + offset)
                 self._sessions.append(session)
                 self._local.session = session
-        if self.stop.wait(max(0, session.ready_at - time.monotonic())):
+        if self.stop.is_set():
             raise CancelledError
         session.limited_hosts.clear()
+        session.started = False
         try:
             return fn(item, session)
         finally:
-            session.ready_at = time.monotonic() + self.delay
+            if session.started:
+                session.ready_at = time.monotonic() + self.delay
 
     def ordered(self, fn: Callable[[T, ScrapeSession], R], items: Sequence[T]) -> Iterator[tuple[T, Future[R]]]:
         # 限制等待写盘的结果数量，避免大曲库一次排队、缓存成千上万张封面。

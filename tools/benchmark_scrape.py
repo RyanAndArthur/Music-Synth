@@ -10,6 +10,7 @@ import time
 import wave
 from contextlib import closing
 from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -35,7 +36,13 @@ def benchmark(root, args):
         Image.new("RGB", (256, 256), (i * 53) % 2**24).save(img, "JPEG")
         covers[title] = img.getvalue()
 
+    http_calls = 0
+    counter_lock = Lock()
+
     def fake_get(session, url, params=None, **kwargs):
+        nonlocal http_calls
+        with counter_lock:
+            http_calls += 1
         time.sleep(args.latency_ms / 1000)
         if url.endswith("/search/get/web"):
             title = params["s"].split()[0]
@@ -59,11 +66,18 @@ def benchmark(root, args):
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg["organize"].update(scrape_workers=args.workers, request_delay_sec=args.delay, save_cover_file=True)
     with patch.object(requests.Session, "get", fake_get):
+        if args.repeat:
+            cfg["organize"]["move_source"] = False
+            first = run_organize_batch(cfg, root)
+            if first["ok"] != args.songs:
+                raise RuntimeError(first["rows"])
+            http_calls = 0
         start = time.perf_counter()
         result = run_organize_batch(cfg, root)
         elapsed = time.perf_counter() - start
 
-    if result["ok"] != args.songs:
+    expected = "skipped" if args.repeat else "ok"
+    if result["total"] != args.songs or result[expected] != args.songs:
         raise RuntimeError(result["rows"])
     with closing(sqlite3.connect(root / "library.db")) as db:
         rows = db.execute("SELECT title FROM songs WHERE has_cover AND has_lrc AND duration_ms=1000").fetchall()
@@ -79,6 +93,8 @@ def benchmark(root, args):
                 or info["title"] != title or path.with_suffix(".jpg").read_bytes() != image
                 or path.with_suffix(".lrc").read_text(encoding="utf-8").strip() != lyric):
             raise RuntimeError(f"输出内容不符：{title}")
+    if args.repeat:
+        print(f"Repeat: {result['skipped']} skipped, {http_calls} HTTP requests")
     return elapsed
 
 
@@ -88,6 +104,7 @@ if __name__ == "__main__":
     parser.add_argument("--workers", type=int, default=12)
     parser.add_argument("--latency-ms", type=float, default=40)
     parser.add_argument("--delay", type=float, default=0.35)
+    parser.add_argument("--repeat", action="store_true", help="保留原文件，仅计时第二次整理并统计模拟请求")
     args = parser.parse_args()
     if args.songs < 1 or not 1 <= args.workers <= 16 or min(args.latency_ms, args.delay) < 0:
         parser.error("歌曲数须为正整数，并发数为 1～16，延迟与间隔须非负")

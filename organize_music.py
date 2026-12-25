@@ -22,11 +22,14 @@ import json
 import os
 import re
 import shutil
+import stat
 import wave
+from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import BoundedSemaphore, Event
 from typing import Any
 
 import requests
@@ -39,7 +42,7 @@ from app_config import DEFAULT_SCRAPE_WORKERS, MAX_SCRAPE_WORKERS
 from audio_tags import AUDIO_EXTS, FORMATS, read_embedded, write_embedded
 from audio_tools import ArchiveCopy, AudioError, BITRATES, DEFAULT_BITRATE, probe
 from cue_sheet import CueTrack, OUTPUT_MARKER, expand_cues
-from db import connect_db, rebuild_index_from_library, upsert_song
+from db import connect_db, duplicate_candidates, rebuild_index_from_library, upsert_song
 from scrape_pool import Cover, ScrapePool, ScrapeSession
 
 console = Console()
@@ -141,6 +144,13 @@ class _ScrapeResult:
     match: tuple[SongMetadata | None, str, bool, str]
     cover: Cover | None
     rate_limited: bool
+
+
+@dataclasses.dataclass
+class _LocalMatch:
+    source_stat: os.stat_result
+    record: dict[str, Any]
+    files: dict[Path, os.stat_result]
 
 
 def fmt_ms(ms: int) -> str:
@@ -1279,6 +1289,142 @@ def collect_audio_files(
     return found
 
 
+def _unchanged(path: Path, before: os.stat_result) -> bool:
+    current = path.stat()
+    return (os.path.samestat(before, current) and before.st_size == current.st_size
+            and before.st_mtime_ns == current.st_mtime_ns)
+
+
+def _same_recording(
+    src: Path, before: os.stat_result, track: CueTrack | None, title: str, artist: str, duration: int,
+    audio: Path, data: dict[str, Any], meta: SongMetadata,
+) -> bool:
+    if (title and title.casefold() != meta.title.casefold()) or (artist and artist.casefold() != meta.artist.casefold()):
+        return False
+    saved_duration = int(data.get("duration_ms", 0))
+    # 跳过联网比在线候选校验更严格，只容许一秒以内的容器舍入差异。
+    if saved_duration <= 0 or abs(saved_duration - duration) > 1000:
+        return False
+    if track:
+        return bool(track.title and data.get("track_number") == track.number
+                    and data.get("original_filename") == src.name and (not track.album or track.album == meta.album))
+    if audio == src:
+        return True
+    # 乱名原件需同时核对文件属性，不能仅凭同名同长认定是之前的输入。
+    if (data.get("original_filename") == src.name and saved_duration == duration
+            and data.get("original_size") == before.st_size and data.get("original_mtime_ns") == before.st_mtime_ns):
+        return True
+    first, second = parse_song_name(src.stem)
+    if second:
+        pair = (sanitize_filename(meta.title).casefold(), sanitize_filename(meta.artist).casefold())
+        return (first.casefold(), second.casefold()) in (pair, pair[::-1])
+    return bool(title and artist and (GENERIC_FILENAME_RE.fullmatch(first) or first.casefold() == title.casefold()))
+
+
+def _find_existing(
+    src: Path, before: os.stat_result, track: CueTrack | None, title: str, artist: str, duration: int,
+    *, root: Path, pattern: str, by_artist: bool, per_song: bool, save_cover: bool,
+    compress: bool, bitrate: int, max_diff_ms: int, protected: set[Path],
+    indexed: Callable[[int], list[Path]] | None, probe_slots: BoundedSemaphore, stop: Event,
+) -> _LocalMatch | None:
+    """只读核实已入库的歌曲。路径与时长仅用于找候选，不单独作为重复依据。"""
+    if duration <= 0:
+        return None
+    suffixes = [src.suffix.lower()]
+    if track:
+        suffixes = [".mp3" if compress else ".flac"]
+    elif compress and suffixes[0] != ".mp3":
+        suffixes.append(".mp3")
+
+    resolved_root = root.resolve()
+
+    def candidates() -> Iterator[Path]:
+        hints = [SongMetadata(title, artist, album=track.album if track else "", release_year=track.year if track else "")]
+        if not track:
+            first, second = parse_song_name(src.stem)
+            hints.extend((SongMetadata(second, first), SongMetadata(first, second)))
+        for hint in hints:
+            name = format_unified_name(pattern, hint)
+            for suffix in suffixes:
+                if not track:
+                    yield archive_path(root, hint, src.stem, suffix, by_artist, per_song)
+                if hint.title:
+                    yield archive_path(root, hint, name, suffix, by_artist, per_song)
+        # 处理原文件名与最终归档名完全不同、或模板引用专辑和年份的旧曲库。
+        if indexed:
+            for path in indexed(duration):
+                if path.suffix.lower() in suffixes and path.is_relative_to(resolved_root):
+                    yield root / path.relative_to(resolved_root)
+
+    output_suffix = suffixes[0] if len(suffixes) == 1 else None
+    seen = set()
+    for audio in candidates():
+        if stop.is_set():
+            raise CancelledError
+        if audio in seen:
+            continue
+        seen.add(audio)
+        try:
+            audio_stat = audio.lstat()
+            if not stat.S_ISREG(audio_stat.st_mode) or not audio_stat.st_size:
+                continue
+            resolved = audio.resolve()
+            if resolved in protected or not resolved.is_relative_to(resolved_root):
+                continue
+            info = choose_sidecar_json_path(audio.parent, audio.stem, audio.name, per_song)
+            lrc = audio.with_suffix(".lrc")
+            paths = [info, lrc]
+            if save_cover:
+                jpg = audio.with_suffix(".jpg")
+                paths.append(jpg if jpg.is_file() else audio.with_suffix(".png"))
+            files = {p: p.lstat() for p in paths}
+            if any(not stat.S_ISREG(s.st_mode) or not s.st_size for s in files.values()):
+                continue
+            files[audio] = audio_stat
+            if audio_stat.st_mtime_ns > files[info].st_mtime_ns:
+                continue
+            data = json.loads(info.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("audio_file") != audio.name or data.get("unified_name") != audio.stem:
+                continue
+            if data.get("audio_size", audio_stat.st_size) != audio_stat.st_size or data.get("lrc_file") not in (None, "", lrc.name):
+                continue
+            if not all(isinstance(data.get(k, ""), str) for k in (
+                "title", "artist", "album", "release_year", "primary_artist", "language", "source",
+                "lyric_source", "plain_lyrics", "updated_at",
+            )):
+                continue
+            styles = data.get("styles", [])
+            if not isinstance(styles, list) or not all(isinstance(style, str) for style in styles):
+                continue
+            meta = SongMetadata(data["title"], data["artist"], data.get("album", ""), data.get("release_year", ""),
+                                primary_artist=data.get("primary_artist", ""))
+            if not meta.title or not meta.artist:
+                continue
+            name = format_unified_name(pattern, meta)
+            if archive_path(root, meta, name, audio.suffix, by_artist, per_song) != audio:
+                continue
+            if not _same_recording(src, before, track, title, artist, duration, audio, data, meta):
+                continue
+            lyrics = lrc.read_text(encoding="utf-8-sig")
+            if not lyrics.strip() or not is_lrc_compatible_with_duration(lyrics, duration, True, max_diff_ms):
+                continue
+            if output_suffix is None:
+                # 有损格式可能按原编码复制，不能仅凭存在同名 MP3 就跳过。
+                with probe_slots:
+                    if stop.is_set():
+                        raise CancelledError
+                    output_suffix = ArchiveCopy(src, probe(src), bitrate).suffix
+            if output_suffix != audio.suffix.lower():
+                continue
+            record = dict(data, audio_path=audio, folder_path=audio.parent, info_path=info, lrc_path=lrc,
+                          has_lrc=True, has_cover=bool(data.get("has_cover_embedded") or save_cover),
+                          added_at=data.get("updated_at"))
+            return _LocalMatch(before, record, files)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, AudioError):
+            continue
+    return None
+
+
 def _sidecars_complete(audio: Path, meta: SongMetadata, per_song_folder: bool, save_cover_file: bool) -> bool:
     if (meta.synced_lyrics or meta.plain_lyrics) and not audio.with_suffix(".lrc").is_file():
         return False
@@ -1293,6 +1439,7 @@ def _write_sidecars_and_upsert(
     meta: SongMetadata,
     used_query: str,
     orig_filename: str,
+    original_stat: os.stat_result,
     unified_name: str,
     song_folder: Path,
     dest_audio: Path,
@@ -1353,6 +1500,8 @@ def _write_sidecars_and_upsert(
         info_data = {
             "unified_name": unified_name,
             "original_filename": orig_filename,
+            "original_size": original_stat.st_size,
+            "original_mtime_ns": original_stat.st_mtime_ns,
             "matched_query": used_query,
             "title": meta.title,
             "artist": meta.artist,
@@ -1370,12 +1519,15 @@ def _write_sidecars_and_upsert(
             "has_cover_embedded": has_embedded_cover,
             "has_synced_lyrics": bool(meta.synced_lyrics),
             "audio_file": dest_audio.name,
+            "audio_size": dest_audio.stat().st_size,
             "lrc_file": lrc_path.name if has_lrc else "",
             "plain_lyrics": meta.plain_lyrics,
             "updated_at": now_str,
         }
         if meta.track_number:
             info_data["track_number"] = meta.track_number
+        if meta.primary_artist:
+            info_data["primary_artist"] = meta.primary_artist
         info_path.write_text(json.dumps(info_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
     upsert_song(
@@ -1500,7 +1652,8 @@ def run_organize_batch(
         if on_progress is not None:
             on_progress(0, 0, "")
         return {
-            "ok": 0, "skipped": 0, "missed": 0, "errors": sheet_errors, "stopped": False, "total": 0, "rows": rows,
+            "ok": 0, "skipped": 0, "local_skips": 0, "missed": 0, "errors": sheet_errors,
+            "stopped": False, "total": 0, "rows": rows,
             "cue_tracks": 0, "cue_errors": sheet_errors,
             "artist_folders": 0, "transcoded": 0, "copied": 0, "compression_errors": 0,
             "original_bytes": 0, "archive_bytes": 0,
@@ -1521,7 +1674,9 @@ def run_organize_batch(
     workers = min(total, workers)
     emit("info", f"同时检索最多 {workers} 首，每路间隔 {delay_sec:g} 秒，按扫描顺序入库。")
 
-    def scrape(task: Path | CueTrack, session: ScrapeSession) -> _ScrapeResult:
+    probe_slots = BoundedSemaphore(2)
+
+    def scrape(task: Path | CueTrack, session: ScrapeSession) -> _ScrapeResult | _LocalMatch:
         # 工作线程只读取源文件、检索与下载。文件冲突、写入及界面回调由批处理线程处理。
         src = task.source if isinstance(task, CueTrack) else task
         before = src.stat()
@@ -1532,6 +1687,21 @@ def run_organize_batch(
         else:
             title, artist, duration = read_audio_hints(src)
             name = src.stem
+        if conflict_policy == "skip":
+            track = task if isinstance(task, CueTrack) else None
+            root = src.parent if save_to_source_dir else library_dir
+            if track and save_to_source_dir:
+                root /= sanitize_filename(track.sheet.stem) + " (分轨)"
+            if not (track and save_to_source_dir and root.is_symlink()):
+                match_local = _find_existing(
+                    src, before, track, title, artist, duration, root=root, pattern=naming_pattern,
+                    by_artist=by_artist, per_song=per_song_folder, save_cover=save_cover_file,
+                    compress=compress, bitrate=bitrate, max_diff_ms=round(max_duration_diff_sec * 1000),
+                    protected=protected, indexed=indexed, probe_slots=probe_slots, stop=pool.stop,
+                )
+                if match_local:
+                    return match_local
+        session.begin_lookup()
         match = query_song_multi_source(
             name, session, tag_title=title, tag_artist=artist, local_duration_ms=duration,
             verify_duration=verify_duration, max_duration_diff_sec=max_duration_diff_sec,
@@ -1552,6 +1722,7 @@ def run_organize_batch(
 
     ok_cnt = 0
     skip_cnt = 0
+    local_skips = 0
     miss_cnt = 0
     err_cnt = sheet_errors
     split_count = 0
@@ -1563,7 +1734,12 @@ def run_organize_batch(
 
     # 原地覆盖时，目标有可能是尚未整理的另一首输入，不能用预取结果覆盖它。
     remaining = {p.resolve() for p in tasks if isinstance(p, Path)} if conflict_policy == "overwrite" else set()
-    with closing(connect_db(db_path)) as conn, closing(ScrapePool(workers, delay_sec, stop_event)) as pool, conn:
+    with (
+        closing(connect_db(db_path)) as conn,
+        duplicate_candidates(db_path, enabled=conflict_policy == "skip") as indexed,
+        closing(ScrapePool(workers, delay_sec, stop_event)) as pool,
+        conn,
+    ):
         for idx, (task, lookup) in enumerate(pool.ordered(scrape, tasks), start=1):
             track = task if isinstance(task, CueTrack) else None
             src_file = track.source if track else task
@@ -1594,11 +1770,22 @@ def run_organize_batch(
                 result = lookup.result()
                 if pool.stop.is_set():
                     raise CancelledError
-                before = result.source_stat
-                current = src_file.stat()
-                if (not os.path.samestat(before, current) or before.st_size != current.st_size
-                        or before.st_mtime_ns != current.st_mtime_ns):
+                if not _unchanged(src_file, result.source_stat):
                     raise ValueError("检索期间源文件已更改，请重新整理此文件")
+
+                if isinstance(result, _LocalMatch):
+                    if not all(_unchanged(p, stamp) for p, stamp in result.files.items()):
+                        raise ValueError("查重期间目标文件已更改，请重新整理此文件")
+                    record = result.record
+                    upsert_song(conn, record, commit=False)
+                    skip_cnt += 1
+                    local_skips += 1
+                    emit("info", f"  本地已核实，跳过联网：{record['unified_name']}")
+                    rows.append({"orig": display_name, "status": "跳过(本地已核实)", "name": record["unified_name"],
+                                 "styles": " / ".join(record.get("styles") or []) or "未分类", "lrc": "有"})
+                    if on_progress is not None:
+                        on_progress(idx, total, display_name)
+                    continue
 
                 meta, used_query, is_net_err, reject_reason = result.match
                 if result.rate_limited:
@@ -1677,6 +1864,7 @@ def run_organize_batch(
                         meta=meta,
                         used_query=used_query,
                         orig_filename=src_file.name,
+                        original_stat=result.source_stat,
                         unified_name=unified_name,
                         song_folder=song_folder,
                         dest_audio=dest_audio,
@@ -1708,6 +1896,7 @@ def run_organize_batch(
                             meta=meta,
                             used_query=used_query,
                             orig_filename=src_file.name,
+                            original_stat=result.source_stat,
                             unified_name=unified_name,
                             song_folder=song_folder,
                             dest_audio=dest_audio,
@@ -1769,6 +1958,7 @@ def run_organize_batch(
                     meta=meta,
                     used_query=used_query,
                     orig_filename=src_file.name,
+                    original_stat=result.source_stat,
                     unified_name=unified_name,
                     song_folder=song_folder,
                     dest_audio=dest_audio,
@@ -1831,6 +2021,8 @@ def run_organize_batch(
             emit("warn", f"已收到停止指令，安全终止（已完成 {completed}/{total} 首）。")
 
     emit("info", f"任务结束：成功入库 {ok_cnt} 首 | 跳过/已同步 {skip_cnt} 首 | 未命中/时长拦截 {miss_cnt} 首 | 异常 {err_cnt} 首")
+    if local_skips:
+        emit("info", f"其中 {local_skips} 首已在本地核实，未发起联网请求。")
     if track_count:
         emit("info", f"本次新生成 {split_count} 轨，原盘与 CUE 已保留")
     if by_artist:
@@ -1853,6 +2045,7 @@ def run_organize_batch(
         "archive_bytes": archive_bytes,
         "ok": ok_cnt,
         "skipped": skip_cnt,
+        "local_skips": local_skips,
         "missed": miss_cnt,
         "errors": err_cnt,
         "stopped": stopped,

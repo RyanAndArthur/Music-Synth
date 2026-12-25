@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from audio_tags import AUDIO_EXTS, FORMATS, read_embedded, write_embedded
@@ -45,6 +47,7 @@ CREATE INDEX IF NOT EXISTS idx_songs_title ON songs(title);
 CREATE INDEX IF NOT EXISTS idx_songs_artist ON songs(artist);
 CREATE INDEX IF NOT EXISTS idx_songs_styles ON songs(styles_text);
 CREATE INDEX IF NOT EXISTS idx_songs_unified ON songs(unified_name);
+CREATE INDEX IF NOT EXISTS idx_songs_duration ON songs(duration_ms);
 -- upsert_song 要按路径忽略大小写查重。原始 audio_path 唯一索引无法用于 LOWER()。
 CREATE INDEX IF NOT EXISTS idx_songs_audio_lower ON songs(LOWER(audio_path));
 """
@@ -135,6 +138,33 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+@contextmanager
+def duplicate_candidates(db_path: Path, *, enabled: bool):
+    """给预取线程只读的路径提示。旧库没有记录原始文件名，可按本地时长缩小范围。"""
+    if not enabled:
+        yield None
+        return
+    with closing(sqlite3.connect(db_path, check_same_thread=False, timeout=0.2)) as reader:
+        reader.execute("PRAGMA query_only = ON")
+        if not reader.execute("SELECT 1 FROM songs LIMIT 1").fetchone():
+            yield None
+            return
+        lock = Lock()
+
+        def find(duration_ms: int) -> list[Path]:
+            # 只在持锁期间读索引。不给同一时长的大批短音频逐一打开配套文件。
+            try:
+                with lock:
+                    rows = reader.execute(
+                        "SELECT audio_path FROM songs WHERE duration_ms = ? LIMIT 9", (duration_ms,)
+                    ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+            return [Path(row[0]) for row in rows] if len(rows) <= 8 else []
+
+        yield find
+
+
 def _dedup_styles(styles: Any) -> list[str]:
     if isinstance(styles, str):
         styles = [s.strip() for s in styles.replace("，", ",").replace("/", ",").split(",") if s.strip()]
@@ -157,11 +187,38 @@ def upsert_song(conn: sqlite3.Connection, record: dict[str, Any], commit: bool =
     if not norm_audio:
         raise ValueError("audio_path 不能为空")
 
+    values = {
+        "unified_name": record.get("unified_name") or Path(norm_audio).stem,
+        "title": record.get("title", ""),
+        "artist": record.get("artist", ""),
+        "album": record.get("album", ""),
+        "styles": styles_json,
+        "styles_text": styles_text,
+        "language": record.get("language", ""),
+        "release_year": record.get("release_year", ""),
+        "duration_ms": int(record.get("duration_ms") or 0),
+        "source": record.get("source", ""),
+        "lyric_source": record.get("lyric_source", ""),
+        "has_lrc": 1 if record.get("has_lrc") else 0,
+        "has_cover": 1 if record.get("has_cover") else 0,
+        "folder_path": normalize_storage_path(record.get("folder_path", "")) or str(Path(norm_audio).parent),
+        "audio_path": norm_audio,
+        "lrc_path": normalize_storage_path(record.get("lrc_path", "")) if record.get("lrc_path") else "",
+        "info_path": normalize_storage_path(record.get("info_path", "")) if record.get("info_path") else "",
+        "plain_lyrics": record.get("plain_lyrics", ""),
+        "added_at": record.get("added_at") or datetime.now().isoformat(timespec="seconds"),
+    }
+
     # Windows 大小写不敏感：检查是否已有仅大小写不同的同路径记录
     existing = conn.execute(
-        "SELECT id, audio_path FROM songs WHERE LOWER(audio_path) = LOWER(?)",
+        "SELECT * FROM songs WHERE LOWER(audio_path) = LOWER(?)",
         (norm_audio,),
     ).fetchone()
+    # 与配套 JSON 一致时不写回相同记录，避免重复扫描触发逐首磁盘同步。
+    if existing and all(existing[k] == v for k, v in values.items()):
+        if commit:
+            conn.commit()
+        return
     if existing and existing["audio_path"] != norm_audio:
         conn.execute("UPDATE songs SET audio_path = ? WHERE id = ?", (norm_audio, existing["id"]))
 
@@ -198,27 +255,7 @@ def upsert_song(conn: sqlite3.Connection, record: dict[str, Any], commit: bool =
             plain_lyrics = excluded.plain_lyrics,
             added_at = excluded.added_at
         """,
-        {
-            "unified_name": record.get("unified_name") or Path(norm_audio).stem,
-            "title": record.get("title", ""),
-            "artist": record.get("artist", ""),
-            "album": record.get("album", ""),
-            "styles": styles_json,
-            "styles_text": styles_text,
-            "language": record.get("language", ""),
-            "release_year": record.get("release_year", ""),
-            "duration_ms": int(record.get("duration_ms") or 0),
-            "source": record.get("source", ""),
-            "lyric_source": record.get("lyric_source", ""),
-            "has_lrc": 1 if record.get("has_lrc") else 0,
-            "has_cover": 1 if record.get("has_cover") else 0,
-            "folder_path": normalize_storage_path(record.get("folder_path", "")) or str(Path(norm_audio).parent),
-            "audio_path": norm_audio,
-            "lrc_path": normalize_storage_path(record.get("lrc_path", "")) if record.get("lrc_path") else "",
-            "info_path": normalize_storage_path(record.get("info_path", "")) if record.get("info_path") else "",
-            "plain_lyrics": record.get("plain_lyrics", ""),
-            "added_at": record.get("added_at") or datetime.now().isoformat(timespec="seconds"),
-        },
+        values,
     )
     if commit:
         conn.commit()
