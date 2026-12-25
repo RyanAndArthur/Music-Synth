@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+from itertools import groupby
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
@@ -28,6 +29,8 @@ from PIL import Image
 import ui_theme as ui
 from app_config import (
     DEFAULT_CONFIG,
+    DEFAULT_SCRAPE_WORKERS,
+    MAX_SCRAPE_WORKERS,
     get_app_dir,
     load_or_init_config,
     resolve_app_path,
@@ -864,7 +867,7 @@ class MusicLibraryApp(ctk.CTk):
         )
         self.opt_conflict.grid(row=22, column=1, columnspan=2, padx=(4, 14), pady=8, sticky="ew")
 
-        ctk.CTkLabel(scroll, text="联网检索间隔（秒）：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
+        ctk.CTkLabel(scroll, text="每路检索间隔（秒）：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
             row=23, column=0, padx=(14, 8), pady=8, sticky="w"
         )
         self.var_delay = tk.StringVar()
@@ -872,12 +875,24 @@ class MusicLibraryApp(ctk.CTk):
             row=23, column=1, padx=4, pady=8, sticky="w"
         )
 
-        ctk.CTkLabel(scroll, text="支持的音频后缀：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
+        ctk.CTkLabel(scroll, text="同时刮削歌曲数：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
             row=24, column=0, padx=(14, 8), pady=8, sticky="w"
+        )
+        self.opt_workers = ctk.CTkOptionMenu(
+            scroll, width=100, values=[str(i) for i in range(1, MAX_SCRAPE_WORKERS + 1)],
+            command=lambda _v: self._auto_save_switch_change(),
+        )
+        self.opt_workers.grid(row=24, column=1, padx=4, pady=8, sticky="w")
+        ctk.CTkLabel(scroll, text="遇到限流时请调低，设为 1 可逐首检索。").grid(
+            row=24, column=2, padx=(4, 14), pady=8, sticky="w"
+        )
+
+        ctk.CTkLabel(scroll, text="支持的音频后缀：", font=ctk.CTkFont(family=FONT_FAMILY, size=13)).grid(
+            row=25, column=0, padx=(14, 8), pady=8, sticky="w"
         )
         self.var_exts = tk.StringVar()
         ctk.CTkEntry(scroll, textvariable=self.var_exts, font=ctk.CTkFont(family=FONT_FAMILY, size=12)).grid(
-            row=24, column=1, columnspan=2, padx=(4, 14), pady=8, sticky="ew"
+            row=25, column=1, columnspan=2, padx=(4, 14), pady=8, sticky="ew"
         )
 
         save_bar = ctk.CTkFrame(page, fg_color="transparent")
@@ -1004,6 +1019,10 @@ class MusicLibraryApp(ctk.CTk):
             default_disp = list(CONFLICT_DISPLAY_TO_KEY.keys())[0]
             self.opt_conflict.set(CONFLICT_KEY_TO_DISPLAY.get(conflict_key, default_disp))
             self.var_delay.set(str(org.get("request_delay_sec", 0.35)))
+            workers = org.get("scrape_workers")
+            if type(workers) is not int or not 1 <= workers <= MAX_SCRAPE_WORKERS:
+                workers = DEFAULT_SCRAPE_WORKERS
+            self.opt_workers.set(str(workers))
             exts = org.get("supported_extensions") or AUDIO_EXTS
             self.var_exts.set(", ".join(exts))
 
@@ -1117,6 +1136,7 @@ class MusicLibraryApp(ctk.CTk):
         self.cfg["organize"]["write_audio_tags"] = bool(self.sw_write_tags.get())
         self.cfg["organize"]["conflict_policy"] = CONFLICT_DISPLAY_TO_KEY.get(self.opt_conflict.get(), "skip")
         self.cfg["organize"]["request_delay_sec"] = delay_val
+        self.cfg["organize"]["scrape_workers"] = int(self.opt_workers.get())
         self.cfg["organize"]["supported_extensions"] = clean_exts
 
         save_config(self.cfg, self.cfg_path)
@@ -1142,9 +1162,13 @@ class MusicLibraryApp(ctk.CTk):
     # 整理入库后台线程
     # ==========================================================================
     def _append_log(self, level: str, text: str) -> None:
+        self._append_logs([(level, text)])
+
+    def _append_logs(self, logs: list[tuple[str, str]]) -> None:
         self.log_box.configure(state="normal")
         self.log_empty.grid_remove()
-        self.log_box.insert("end", text + "\n", level)
+        for level, lines in groupby(logs, key=lambda row: row[0]):
+            self.log_box.insert("end", "".join(text + "\n" for _, text in lines), level)
         self.log_box.see("end")
         self.log_box.configure(state="disabled")
 
@@ -1262,44 +1286,54 @@ class MusicLibraryApp(ctk.CTk):
             self.lbl_progress.configure(text="正在等待当前歌曲完成后安全停止...")
 
     def _poll_ui_queue(self) -> None:
-        try:
-            while True:
+        # 大量本地命中时分批让出主线程，保留全部日志，每批只刷新一次进度。
+        logs = []
+        progress = done = None
+        for _ in range(256):
+            try:
                 kind, payload = self.ui_queue.get_nowait()
-                if kind == "log":
-                    lv, msg = payload
-                    self._append_log(lv, msg)
-                elif kind == "progress":
-                    cur, tot, name = payload
-                    if tot > 0:
-                        self.progress_bar.set(cur / tot)
-                        self.lbl_percent.configure(text=f"{cur / tot:.0%}")
-                        if not self.stop_event.is_set():
-                            display = name if len(name) <= 38 else name[:30] + "…" + name[-7:]
-                            self.lbl_progress.configure(text=f"{cur} / {tot}    {display}")
-                    else:
-                        self.progress_bar.set(0.0)
-                        self.lbl_progress.configure(text="输入目录暂无可处理的音频文件。")
-                elif kind == "done":
-                    self._set_running_state(False)
-                    self._refresh_sidebar_stats()
-                    self._refresh_search_styles()
-                    ok_c = payload.get("ok", 0)
-                    sk_c = payload.get("skipped", 0)
-                    ms_c = payload.get("missed", 0)
-                    er_c = payload.get("errors", 0)
-                    if payload.get("stopped"):
-                        self.lbl_progress.configure(text="整理已停止")
-                    elif payload.get("total", 0) > 0:
-                        self.progress_bar.set(1.0)
-                        self.lbl_percent.configure(text="100%")
-                        self.lbl_progress.configure(
-                            text=f"整理完成    成功 {ok_c}    跳过或同步 {sk_c}    未匹配 {ms_c}    异常 {er_c}"
-                        )
-                    else:
-                        self.lbl_progress.configure(text="整理失败，请查看日志" if er_c else "没有找到可整理的歌曲")
-        except queue.Empty:
-            pass
-        self.after(100, self._poll_ui_queue)
+            except queue.Empty:
+                break
+            if kind == "log":
+                logs.append(payload)
+            elif kind == "progress":
+                progress = payload
+            elif kind == "done":
+                done = payload
+                break
+
+        if logs:
+            self._append_logs(logs)
+        if progress is not None and (done is None or done.get("stopped")):
+            cur, tot, name = progress
+            if tot > 0:
+                self.progress_bar.set(cur / tot)
+                self.lbl_percent.configure(text=f"{cur / tot:.0%}")
+                if not self.stop_event.is_set():
+                    display = name if len(name) <= 38 else name[:30] + "…" + name[-7:]
+                    self.lbl_progress.configure(text=f"{cur} / {tot}    {display}")
+            else:
+                self.progress_bar.set(0.0)
+                self.lbl_progress.configure(text="输入目录暂无可处理的音频文件。")
+        if done is not None:
+            self._set_running_state(False)
+            self._refresh_sidebar_stats()
+            self._refresh_search_styles()
+            ok_c = done.get("ok", 0)
+            sk_c = done.get("skipped", 0)
+            ms_c = done.get("missed", 0)
+            er_c = done.get("errors", 0)
+            if done.get("stopped"):
+                self.lbl_progress.configure(text="整理已停止")
+            elif done.get("total", 0) > 0:
+                self.progress_bar.set(1.0)
+                self.lbl_percent.configure(text="100%")
+                self.lbl_progress.configure(
+                    text=f"整理完成    成功 {ok_c}    跳过或同步 {sk_c}    未匹配 {ms_c}    异常 {er_c}"
+                )
+            else:
+                self.lbl_progress.configure(text="整理失败，请查看日志" if er_c else "没有找到可整理的歌曲")
+        self.after(100 if self.ui_queue.empty() else 5, self._poll_ui_queue)
 
     # ==========================================================================
     # 曲库检索、详情与管理

@@ -136,11 +136,14 @@ class DesktopTests(unittest.TestCase):
                     self.assertFalse(switch.get())
                     self.assertEqual(switch.cget("state"), "disabled")
                 app.settings_bitrate.set("192 kbps")
+                self.assertEqual(app.opt_workers.get(), str(gui_app.DEFAULT_SCRAPE_WORKERS))
+                app.opt_workers.set("4")
                 app._auto_save_switch_change()
                 self.assertEqual(app.quick_bitrate.get(), "192 kbps")
                 saved, _ = gui_app.load_or_init_config(app.cfg_path)
                 self.assertTrue(saved["naming"]["artist_folder"])
                 self.assertEqual(saved["organize"]["bitrate_kbps"], 192)
+                self.assertEqual(saved["organize"]["scrape_workers"], 4)
                 self.assertTrue(saved["organize"]["compress_audio"])
                 self.assertFalse(saved["organize"]["split_cue"])
                 app.sw_split_cue.toggle()
@@ -159,5 +162,37 @@ class DesktopTests(unittest.TestCase):
                 app.update()
                 self.assertTrue(app.log_empty.winfo_ismapped())
                 self.assertTrue((Path(tmp) / "config.yaml").exists())
+                self._check_queue(app)
             finally:
                 app.destroy()
+
+    def _check_queue(self, app):
+        app._set_running_state(True)
+        lines = [f"本地核实 {i}" for i in range(300)]
+        for i, line in enumerate(lines, 1):
+            app.ui_queue.put(("log", ("info", line)))
+            app.ui_queue.put(("progress", (i, len(lines), line)))
+        app.ui_queue.put(("log", ("success", "结束")))
+        app.ui_queue.put(("done", {"total": len(lines), "skipped": len(lines)}))
+        with patch.object(app, "after"):
+            with (patch.object(app.log_box, "insert", wraps=app.log_box.insert) as insert,
+                  patch.object(app.progress_bar, "set", wraps=app.progress_bar.set) as progress):
+                app._poll_ui_queue()
+                insert.assert_called_once()
+                progress.assert_called_once()
+                self.assertTrue(app.is_running)
+            while not app.ui_queue.empty():
+                app._poll_ui_queue()
+            self.assertEqual(app.log_box.get("1.0", "end-1c").splitlines(), lines + ["结束"])
+            self.assertIn("success", app.log_box.tag_names("301.0"))
+            self.assertFalse(app.is_running)
+            self.assertEqual(app.lbl_percent.cget("text"), "100%")
+
+            app._set_running_state(True)
+            app._stop_organize()
+            app.ui_queue.put(("progress", (1, 4, "已处理")))
+            app.ui_queue.put(("done", {"total": 4, "stopped": True}))
+            app._poll_ui_queue()
+            self.assertFalse(app.is_running)
+            self.assertEqual(app.lbl_percent.cget("text"), "25%")
+            self.assertEqual(app.lbl_progress.cget("text"), "整理已停止")

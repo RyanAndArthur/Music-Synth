@@ -48,9 +48,10 @@ class ArchiveTests(unittest.TestCase):
 
     def batch(self, **kwargs):
         with (
-            patch.object(music, "query_song_multi_source", return_value=(self.meta, "晴天", False, "")),
+            patch.object(music, "query_song_multi_source", return_value=(self.meta, "晴天", False, "")) as query,
             patch.object(music, "download_cover_bytes", return_value=(self.cover.getvalue(), "image/jpeg")),
         ):
+            self.query = query
             return music.run_organize_batch(self.cfg, self.root, **kwargs,
                                             on_log=lambda level, text: self.messages.append(text))
 
@@ -150,7 +151,10 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(info["artist"], "甲/乙")
         self.cfg["organize"]["conflict_policy"] = "skip"
         with patch.object(audio, "transcode", side_effect=AssertionError):
-            self.assertEqual(self.batch()["skipped"], 1)
+            repeat = self.batch()
+        self.query.assert_not_called()
+        self.assertEqual((repeat["skipped"], repeat["local_skips"]), (1, 1), self.messages)
+        self.assertEqual(self.src.read_bytes(), original)
         self.cfg["organize"]["conflict_policy"] = "rename"
         self.assertEqual(self.batch()["ok"], 1)
         alt = dest.parent.parent / "甲、乙 - 晴天 (2)" / "甲、乙 - 晴天 (2).mp3"
