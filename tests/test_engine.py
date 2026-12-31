@@ -191,6 +191,8 @@ class BatchEngineTests(unittest.TestCase):
 
     def test_restore_missing_lyrics_and_art_from_verified_tags(self):
         self.meta.cover_url = "https://cover.invalid/album"
+        self.meta.synced_lyrics = "[00:00.10]line one\n[00:00.50]line two"
+        self.meta.plain_lyrics = "line one\nline two"
         self.cfg["organize"]["save_cover_file"] = True
         image = b"\xff\xd8\xff" + bytes(2000)
         with patch.object(music, "download_cover_bytes", return_value=(image, "image/jpeg")):

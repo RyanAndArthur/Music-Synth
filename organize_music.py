@@ -1654,7 +1654,8 @@ def _recover_missing(match: _LocalMatch, duration: int, max_diff_ms: int, source
                 or not is_lrc_compatible_with_duration(lrc, duration, True, max_diff_ms)):
             return False
         path = audio.with_suffix(".lrc")
-        match.repairs[path] = (lrc + "\n").encode("utf-8")
+        # 与首次写入的 Path.write_text 保持一致，包括 Windows 的 CRLF。
+        match.repairs[path] = (lrc + "\n").replace("\n", os.linesep).encode("utf-8")
         data.update(lrc_path=path, has_lrc=True)
     return bool(match.repairs)
 
