@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import stat
+import time
 import wave
 from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
@@ -37,6 +38,7 @@ import yaml
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from app_config import DEFAULT_SCRAPE_WORKERS, MAX_SCRAPE_WORKERS
 from audio_tags import AUDIO_EXTS, FORMATS, read_embedded, write_embedded
@@ -1565,6 +1567,8 @@ def run_organize_batch(
     on_progress: Any = None,
     stop_event: Any = None,
     selected_files: list[Path] | None = None,
+    on_library_count: Callable[[int], None] | None = None,
+    on_issue: Callable[[dict[str, str]], None] | None = None,
 ) -> dict[str, Any]:
     from app_config import resolve_app_path
 
@@ -1627,10 +1631,18 @@ def run_organize_batch(
     )
 
     rows: list[dict[str, str]] = []
+    issues: list[dict[str, str]] = []
+
+    def record_issue(orig: str, status: str, path: Path, reason: str, lrc: str = "-") -> None:
+        rows.append({"orig": orig, "status": status, "name": "-", "styles": "-", "lrc": lrc})
+        issue = {"orig": orig, "status": status, "path": str(path.absolute()), "reason": reason or status}
+        issues.append(issue)
+        if on_issue is not None:
+            on_issue(issue)
 
     def cue_error(sheet: Path, reason: str) -> None:
         emit("error", f"CUE 分轨失败，已保留原件：{sheet.name}（{reason}）")
-        rows.append({"orig": sheet.name, "status": "曲目表异常", "name": "-", "styles": "-", "lrc": "-"})
+        record_issue(sheet.name, "曲目表异常", sheet, reason)
 
     if split_cue:
         tasks, protected = expand_cues(files, supported_exts, selected_files is not None or input_dir.is_file(), cue_error)
@@ -1653,7 +1665,7 @@ def run_organize_batch(
             on_progress(0, 0, "")
         return {
             "ok": 0, "skipped": 0, "local_skips": 0, "missed": 0, "errors": sheet_errors,
-            "stopped": False, "total": 0, "rows": rows,
+            "stopped": False, "total": 0, "rows": rows, "issues": issues,
             "cue_tracks": 0, "cue_errors": sheet_errors,
             "artist_folders": 0, "transcoded": 0, "copied": 0, "compression_errors": 0,
             "original_bytes": 0, "archive_bytes": 0,
@@ -1740,14 +1752,27 @@ def run_organize_batch(
         closing(ScrapePool(workers, delay_sec, stop_event)) as pool,
         conn,
     ):
+        last_commit = time.monotonic()
+
+        def commit_batch() -> None:
+            # 用写入线程的连接统计已提交记录，跳过、覆盖和补录不会虚增收录数。
+            nonlocal last_commit
+            if conn.in_transaction:
+                conn.commit()
+                last_commit = time.monotonic()
+                if on_library_count is not None:
+                    on_library_count(conn.execute("SELECT COUNT(*) FROM songs").fetchone()[0])
+
         for idx, (task, lookup) in enumerate(pool.ordered(scrape, tasks), start=1):
             track = task if isinstance(task, CueTrack) else None
             src_file = track.source if track else task
             if pool.stop.is_set():
                 break
             # 仅合并已就绪的连续结果，不在等待网络或执行转码时占用数据库写锁。
-            if not lookup.done() or track or compress or (idx - 1) % workers == 0:
-                conn.commit()
+            # 慢盘复制大文件时也要及时提交上一首，不等整个并发批次完成。
+            refresh_due = on_library_count is not None and time.monotonic() - last_commit >= 0.5
+            if refresh_due or not lookup.done() or track or compress or (idx - 1) % workers == 0:
+                commit_batch()
 
             try:
                 display_name = str(src_file.relative_to(input_dir)) if input_dir.is_dir() else src_file.name
@@ -1756,6 +1781,8 @@ def run_organize_batch(
 
             if track:
                 display_name = f"{track.sheet.name} · {track.number:02d} {track.title}"
+            # 记录用户可定位的文件，成功移动后再切换到新路径，分轨始终定位到曲目表。
+            issue_path = track.sheet if track else src_file
             if on_progress is not None:
                 on_progress(idx - 1, total, display_name)
 
@@ -1805,7 +1832,8 @@ def run_organize_batch(
                     if is_net_err or result.rate_limited:
                         emit("error", f"  网络异常、接口超时或限流，已保留原文件：{src_file.name}")
                         err_cnt += 1
-                        rows.append({"orig": display_name, "status": "网络异常", "name": "-", "styles": "-", "lrc": "-"})
+                        reason = "音源限流，请稍后重试或调低同时刮削歌曲数" if result.rate_limited else "网络连接失败或音源接口超时"
+                        record_issue(display_name, "网络异常", issue_path, reason)
                     else:
                         if reject_reason:
                             emit("warn", f"  ⚠️ {reject_reason}")
@@ -1816,10 +1844,10 @@ def run_organize_batch(
 
                         # 保存到源目录模式下，未命中/时长不符的歌曲一律安全保留在原源目录不乱挪！
                         if (not save_to_source_dir) and move_unmatched and not has_correction and src_file.exists():
-                            moved = safe_move(src_file, unmatched_dir)
-                            emit("warn", f"  已移至未匹配目录：{moved.name}")
+                            issue_path = safe_move(src_file, unmatched_dir)
+                            emit("warn", f"  已移至未匹配目录：{issue_path.name}")
                         miss_cnt += 1
-                        rows.append({"orig": display_name, "status": status_label, "name": "-", "styles": "-", "lrc": "无"})
+                        record_issue(display_name, status_label, issue_path, reject_reason or "未命中任何音源", lrc="无")
                     if on_progress is not None:
                         on_progress(idx, total, display_name)
                     continue
@@ -1854,6 +1882,7 @@ def run_organize_batch(
                 if same_file:
                     if src_file.name != dest_audio.name:
                         os.replace(str(src_file), str(dest_audio))
+                        issue_path = dest_audio
 
                     only_missing = conflict_policy == "skip" and _sidecars_complete(
                         dest_audio, meta, per_song_folder, save_cover_file,
@@ -1949,6 +1978,7 @@ def run_organize_batch(
                     emit("info", f"  {action}  ·  {dest_audio.relative_to(root)}")
                 elif move_source and not has_correction:
                     shutil.move(str(src_file), str(dest_audio))
+                    issue_path = dest_audio
                 else:
                     shutil.copy2(str(src_file), str(dest_audio))
 
@@ -2002,19 +2032,20 @@ def run_organize_batch(
                 err_cnt += 1
                 status = "分轨失败" if track else "归档失败"
                 emit("error", f"  {status}，已保留原件：{display_name} ({exc})")
-                rows.append({"orig": display_name, "status": status, "name": "-", "styles": "-", "lrc": "-"})
+                record_issue(display_name, status, issue_path, str(exc))
             except PermissionError as exc:
                 err_cnt += 1
                 emit("error", f"  处理失败（文件正被播放器或其他程序占用，请关闭占用后重试）：{src_file.name} ({exc})")
-                rows.append({"orig": display_name, "status": "文件被占用", "name": "-", "styles": "-", "lrc": "-"})
+                record_issue(display_name, "文件被占用", issue_path, f"请关闭占用程序或检查文件权限（{exc}）")
             except Exception as exc:
                 err_cnt += 1
                 emit("error", f"  处理异常（已隔离，继续处理下一首）：{src_file.name} -> {exc}")
-                rows.append({"orig": display_name, "status": "异常失败", "name": "-", "styles": "-", "lrc": "-"})
+                record_issue(display_name, "异常失败", issue_path, str(exc) or type(exc).__name__)
 
             if on_progress is not None:
                 on_progress(idx, total, display_name)
 
+        commit_batch()
         completed = len(rows) - sheet_errors
         stopped = completed < total
         if stopped:
@@ -2051,6 +2082,7 @@ def run_organize_batch(
         "stopped": stopped,
         "total": total,
         "rows": rows,
+        "issues": issues,
     }
 
 
@@ -2093,7 +2125,7 @@ def main() -> int:
         conn = connect_db(db_path)
         total = rebuild_index_from_library(conn, scan_root)
         conn.close()
-        console.print(f"[bold green]索引重建完成！扫描目录 {scan_root}，共收录 {total} 首歌曲 -> {db_path}[/bold green]")
+        console.print(Text(f"索引重建完成！扫描目录 {scan_root}，共收录 {total} 首歌曲 -> {db_path}", style="bold green"))
         return 0
 
     if args.copy:
@@ -2113,7 +2145,7 @@ def main() -> int:
     def cli_log(level: str, msg: str) -> None:
         style_map = {"success": "green", "warn": "yellow", "error": "red", "info": "cyan"}
         color = style_map.get(level, "white")
-        console.print(f"[{color}]{msg}[/{color}]")
+        console.print(Text(msg, style=color))
 
     res = run_organize_batch(
         cfg=cfg,
@@ -2134,8 +2166,20 @@ def main() -> int:
         for r in rows:
             st = r["status"]
             color = "green" if st.startswith("成功") else ("yellow" if ("跳过" in st or "已同步" in st or "时长" in st) else "red")
-            table.add_row(r["orig"], f"[{color}]{st}[/{color}]", r["name"], r["styles"], r["lrc"])
+            table.add_row(Text(r["orig"]), Text(st, style=color), Text(r["name"]), Text(r["styles"]), Text(r["lrc"]))
         console.print(table)
+
+    issues = res.get("issues") or []
+    if issues:
+        console.print()
+        pending = Table(title=f"待处理清单（{len(issues)} 项）")
+        pending.add_column("原文件或曲目")
+        pending.add_column("状态", style="yellow")
+        pending.add_column("原因")
+        pending.add_column("当前路径")
+        for issue in issues:
+            pending.add_row(Text(issue["orig"]), Text(issue["status"]), Text(issue["reason"]), Text(issue["path"]))
+        console.print(pending)
 
     return 0 if res.get("errors", 0) == 0 else 2
 

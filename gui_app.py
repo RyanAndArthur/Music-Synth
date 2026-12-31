@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import csv
 import io
 import os
 import queue
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+from contextlib import closing
 from itertools import groupby
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -164,6 +166,7 @@ class MusicLibraryApp(ctk.CTk):
         self.worker_thread: threading.Thread | None = None
         self.stop_event = threading.Event()
         self.is_running = False
+        self.batch_issues: list[dict[str, str]] = []
 
         self.search_rows: list[dict[str, Any]] = []
         self.selected_song: dict[str, Any] = {}
@@ -432,24 +435,132 @@ class MusicLibraryApp(ctk.CTk):
         log_panel.grid(row=3, column=0, sticky="nsew")
         log_panel.grid_rowconfigure(1, weight=1)
         log_panel.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(
-            log_panel, text="整理日志", font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
-        ).grid(row=0, column=0, padx=18, pady=10, sticky="w")
-        ctk.CTkButton(
-            log_panel, text="清空日志", width=80, fg_color="transparent", text_color=ui.MUTED,
-            command=self._clear_log,
-        ).grid(row=0, column=1, padx=12, pady=10, sticky="e")
+        tabs = ctk.CTkFrame(log_panel, fg_color="transparent")
+        tabs.grid(row=0, column=0, padx=14, pady=10, sticky="ew")
+        tab_font = ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold")
+        self.log_tab = ctk.CTkButton(tabs, text="整理日志", width=88, font=tab_font,
+                                     command=lambda: self._show_issues(False))
+        self.log_tab.pack(side="left")
+        self.issues_tab = ctk.CTkButton(tabs, text="待处理  0", width=102, font=tab_font, state="disabled",
+                                        command=lambda: self._show_issues(True))
+        self.issues_tab.pack(side="left", padx=6)
+        self.log_clear = ctk.CTkButton(
+            log_panel, text="清空日志", width=80, fg_color="transparent", text_color=ui.MUTED, command=self._clear_log,
+        )
+        self.log_clear.grid(row=0, column=1, padx=12, pady=10, sticky="e")
+        self.log_body = ctk.CTkFrame(log_panel, fg_color="transparent")
+        self.log_body.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=14, pady=(0, 14))
+        self.log_body.grid_rowconfigure(0, weight=1)
+        self.log_body.grid_columnconfigure(0, weight=1)
         self.log_box = ctk.CTkTextbox(
-            log_panel, font=ctk.CTkFont(family=FONT_FAMILY, size=13), corner_radius=8,
+            self.log_body, font=ctk.CTkFont(family=FONT_FAMILY, size=13), corner_radius=8,
             border_spacing=10, wrap="word", state="disabled",
         )
-        self.log_box.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=14, pady=(0, 14))
+        self.log_box.grid(row=0, column=0, sticky="nsew")
         self.log_empty = ctk.CTkLabel(
-            log_panel, text="整理开始后，歌曲匹配和保存记录会显示在这里",
+            self.log_body, text="整理开始后，歌曲匹配和保存记录会显示在这里",
             image=ui.record_icon(42), compound="top", pady=10,
             fg_color=ui.FIELD, bg_color=ui.FIELD, text_color=ui.MUTED,
         )
-        self.log_empty.grid(row=1, column=0, columnspan=2, pady=(0, 14))
+        self.log_empty.grid(row=0, column=0)
+        self._build_issues(log_panel)
+        self._show_issues(False)
+
+    def _build_issues(self, panel: ctk.CTkFrame) -> None:
+        self.issue_actions = ctk.CTkFrame(panel, fg_color="transparent")
+        self.issue_actions.grid(row=0, column=1, padx=14, pady=10, sticky="e")
+        ctk.CTkButton(self.issue_actions, text="定位文件", width=86, command=self._locate_issue).pack(side="left")
+        ctk.CTkButton(self.issue_actions, text="导出清单", width=86, command=self._export_issues).pack(
+            side="left", padx=(8, 0)
+        )
+        self.issue_body = ctk.CTkFrame(panel, fg_color="transparent")
+        self.issue_body.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=14, pady=(0, 14))
+        self.issue_body.grid_rowconfigure(0, weight=1)
+        self.issue_body.grid_columnconfigure(0, weight=1)
+        self.issue_tree = ttk.Treeview(self.issue_body, columns=("orig", "status", "reason"),
+                                       show="headings", selectmode="browse", style="Issues.Treeview", height=3)
+        for key, label, width in (("orig", "歌曲或文件", 224), ("status", "状态", 130), ("reason", "原因", 390)):
+            self.issue_tree.heading(key, text=label, anchor="w")
+            self.issue_tree.column(key, anchor="w", width=width, minwidth=96, stretch=key != "status")
+        self.issue_tree.grid(row=0, column=0, sticky="nsew")
+        scroll = ctk.CTkScrollbar(self.issue_body, command=self.issue_tree.yview)
+        self.issue_tree.configure(yscrollcommand=scroll.set)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.issue_detail = ctk.CTkTextbox(
+            self.issue_body, height=50, wrap="char", state="disabled", text_color=ui.MUTED,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+        )
+        self.issue_detail.grid(row=1, column=0, columnspan=2, pady=(6, 0), sticky="ew")
+        self.issue_tree.bind("<<TreeviewSelect>>", lambda _e: self._show_issue_detail())
+        self.issue_tree.bind("<Double-1>", lambda e: self._locate_issue() if self.issue_tree.identify_row(e.y) else None)
+        self.issue_tree.bind("<Return>", lambda _e: self._locate_issue())
+
+    def _show_issues(self, visible: bool) -> None:
+        for tab, body, actions, active in (
+            (self.log_tab, self.log_body, self.log_clear, not visible),
+            (self.issues_tab, self.issue_body, self.issue_actions, visible),
+        ):
+            tab.configure(fg_color=ui.SELECTED if active else "transparent",
+                          text_color=ui.GOLD if active else ui.MUTED,
+                          hover_color=ui.SELECTED if active else ui.SURFACE)
+            if active:
+                body.grid()
+                actions.grid()
+            else:
+                body.grid_remove()
+                actions.grid_remove()
+
+    def _add_issues(self, issues: list[dict[str, str]]) -> None:
+        for item in issues:
+            self.issue_tree.insert("", "end", iid=str(len(self.batch_issues)),
+                                   values=(item["orig"], item["status"], item["reason"]))
+            self.batch_issues.append(item)
+        self.issues_tab.configure(text=f"待处理  {len(self.batch_issues):,}", state="normal")
+        if not self.issue_tree.selection():
+            self.issue_tree.selection_set("0")
+
+    def _show_issue_detail(self) -> None:
+        selected = self.issue_tree.selection()
+        self.issue_detail.configure(state="normal")
+        self.issue_detail.delete("1.0", "end")
+        if selected:
+            item = self.batch_issues[int(selected[0])]
+            self.issue_detail.insert("1.0", f"文件位置  {item['path']}\n具体原因  {item['reason']}")
+        self.issue_detail.configure(state="disabled")
+
+    def _locate_issue(self) -> None:
+        selected = self.issue_tree.selection()
+        if not selected:
+            return
+        path = Path(self.batch_issues[int(selected[0])]["path"])
+        try:
+            if path.is_file():
+                subprocess.Popen(["explorer", f"/select,{path}"])
+            elif path.parent.is_dir():
+                os.startfile(str(path.parent))
+            else:
+                messagebox.showwarning("文件不存在", f"未找到文件：\n{path}")
+        except OSError as exc:
+            messagebox.showerror("无法定位文件", str(exc))
+
+    def _export_issues(self) -> None:
+        target = filedialog.asksaveasfilename(
+            title="导出待处理清单", initialfile="待处理歌曲.csv",
+            defaultextension=".csv", filetypes=[("CSV 文件", "*.csv")],
+        )
+        if not target:
+            return
+        try:
+            with Path(target).open("w", encoding="utf-8-sig", newline="") as out:
+                writer = csv.writer(out)
+                writer.writerow(["歌曲或文件", "状态", "原因", "文件位置"])
+                for item in self.batch_issues:
+                    # 防止表格软件把外部文件名或接口错误文本当作公式。
+                    values = (item[key] for key in ("orig", "status", "reason", "path"))
+                    writer.writerow("'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value
+                                    for value in values)
+        except OSError as exc:
+            messagebox.showerror("导出失败", str(exc))
 
     # ==========================================================================
     # 页面 2：曲库检索管理
@@ -934,6 +1045,8 @@ class MusicLibraryApp(ctk.CTk):
             "Treeview.Heading", background=ui.color(ui.SURFACE), foreground=ui.color(ui.GOLD),
             relief="flat", padding=(4, 7), font=(FONT_FAMILY, 10, "bold"),
         )
+        self.tree_style.configure("Issues.Treeview", rowheight=28)
+        self.tree_style.configure("Issues.Treeview.Heading", padding=(4, 4))
         self.tree_style.map("Treeview.Heading", background=[("active", ui.color(ui.HOVER))])
         self.tree_style.map(
             "Treeview", background=[("selected", ui.color(ui.SELECTED))],
@@ -1233,6 +1346,10 @@ class MusicLibraryApp(ctk.CTk):
     def _set_running_state(self, running: bool) -> None:
         self.is_running = running
         if running:
+            self._show_issues(False)
+            self.issue_tree.delete(*self.issue_tree.get_children())
+            self.batch_issues.clear()
+            self.issues_tab.configure(text="待处理  0", state="disabled")
             self.lbl_progress.configure(text="正在读取歌曲…")
             self.lbl_percent.configure(text="0%")
         self.btn_start.configure(state="disabled" if running else "normal")
@@ -1247,6 +1364,7 @@ class MusicLibraryApp(ctk.CTk):
         self._set_running_state(True)
         self.progress_bar.set(0.0)
         cfg_snapshot = copy.deepcopy(self.cfg)
+        database = cfg_snapshot["paths"]["database"]
 
         def worker() -> None:
             try:
@@ -1256,6 +1374,8 @@ class MusicLibraryApp(ctk.CTk):
                     selected_files=selected_files,
                     on_log=lambda lv, msg: self.ui_queue.put(("log", (lv, msg))),
                     on_progress=lambda cur, tot, name: self.ui_queue.put(("progress", (cur, tot, name))),
+                    on_library_count=lambda total: self.ui_queue.put(("library_count", (database, total))),
+                    on_issue=lambda item: self.ui_queue.put(("issue", item)),
                     stop_event=self.stop_event,
                 )
                 self.ui_queue.put(("done", res))
@@ -1288,7 +1408,8 @@ class MusicLibraryApp(ctk.CTk):
     def _poll_ui_queue(self) -> None:
         # 大量本地命中时分批让出主线程，保留全部日志，每批只刷新一次进度。
         logs = []
-        progress = done = None
+        issues = []
+        progress = library_count = done = None
         for _ in range(256):
             try:
                 kind, payload = self.ui_queue.get_nowait()
@@ -1298,12 +1419,22 @@ class MusicLibraryApp(ctk.CTk):
                 logs.append(payload)
             elif kind == "progress":
                 progress = payload
+            elif kind == "library_count":
+                database, total = payload
+                if database == self.cfg["paths"]["database"]:
+                    library_count = total
+            elif kind == "issue":
+                issues.append(payload)
             elif kind == "done":
                 done = payload
                 break
 
         if logs:
             self._append_logs(logs)
+        if issues:
+            self._add_issues(issues)
+        if library_count is not None:
+            self.lbl_total_songs.configure(text=f"{library_count:,} 首")
         if progress is not None and (done is None or done.get("stopped")):
             cur, tot, name = progress
             if tot > 0:
@@ -1317,6 +1448,8 @@ class MusicLibraryApp(ctk.CTk):
                 self.lbl_progress.configure(text="输入目录暂无可处理的音频文件。")
         if done is not None:
             self._set_running_state(False)
+            if self.batch_issues:
+                self._show_issues(True)
             self._refresh_sidebar_stats()
             self._refresh_search_styles()
             ok_c = done.get("ok", 0)
@@ -1324,7 +1457,8 @@ class MusicLibraryApp(ctk.CTk):
             ms_c = done.get("missed", 0)
             er_c = done.get("errors", 0)
             if done.get("stopped"):
-                self.lbl_progress.configure(text="整理已停止")
+                remaining = f"    待处理 {len(self.batch_issues)} 项" if self.batch_issues else ""
+                self.lbl_progress.configure(text="整理已停止" + remaining)
             elif done.get("total", 0) > 0:
                 self.progress_bar.set(1.0)
                 self.lbl_percent.configure(text="100%")
@@ -1332,7 +1466,10 @@ class MusicLibraryApp(ctk.CTk):
                     text=f"整理完成    成功 {ok_c}    跳过或同步 {sk_c}    未匹配 {ms_c}    异常 {er_c}"
                 )
             else:
-                self.lbl_progress.configure(text="整理失败，请查看日志" if er_c else "没有找到可整理的歌曲")
+                if self.batch_issues:
+                    self.lbl_progress.configure(text=f"未能整理，待处理 {len(self.batch_issues)} 项")
+                else:
+                    self.lbl_progress.configure(text="整理失败，请查看日志" if er_c else "没有找到可整理的歌曲")
         self.after(100 if self.ui_queue.empty() else 5, self._poll_ui_queue)
 
     # ==========================================================================
@@ -1349,11 +1486,11 @@ class MusicLibraryApp(ctk.CTk):
     def _refresh_sidebar_stats(self) -> None:
         db_path, _ = self._get_db_and_lib_paths()
         try:
-            conn = connect_db(db_path)
-            total = conn.execute("SELECT COUNT(*) FROM songs").fetchone()[0]
-            conn.close()
+            with closing(connect_db(db_path)) as conn:
+                total = conn.execute("SELECT COUNT(*) FROM songs").fetchone()[0]
         except Exception:
-            total = 0
+            # 临时锁库等读取失败时保留最后一次成功取得的收录数。
+            return
         self.lbl_total_songs.configure(text=f"{total:,} 首")
 
     def _refresh_search_styles(self) -> None:
