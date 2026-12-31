@@ -101,3 +101,51 @@ def nav_icon(page: str, active: bool) -> ctk.CTkImage:
 
     light, dark = GOLD if active else MUTED
     return ctk.CTkImage(light_image=draw(light), dark_image=draw(dark), size=(18, 18))
+
+
+def preference_image(key: str, size: int, ink: str) -> Image.Image:
+    """在导航、归档选项与目录树里使用同一组线条图标。"""
+    image = Image.new("RGBA", (80, 80))
+    p = ImageDraw.Draw(image)
+    if key in ("paths", "artist", "letter", "both", "smart"):
+        p.line([(7, 30), (7, 16), (31, 16), (39, 24), (68, 24)], fill=ink, width=5)
+        p.rounded_rectangle((6, 26, 73, 68), radius=7, outline=ink, width=5)
+        if key in ("letter", "both"):
+            p.line([(29, 57), (39, 36), (49, 57)], fill=ink, width=5)
+            p.line((32, 50, 46, 50), fill=ink, width=4)
+            if key == "both":
+                p.rectangle((54, 50, 78, 71), outline=ink, width=4)
+        elif key in ("artist", "smart"):
+            p.ellipse((33, 34, 46, 47), outline=ink, width=4)
+            p.arc((27, 49, 53, 68), 180, 360, fill=ink, width=4)
+            if key == "smart":
+                p.polygon([(61, 2), (65, 12), (76, 16), (65, 20), (61, 31),
+                           (57, 20), (46, 16), (57, 12)], fill=ink)
+    elif key == "flat":
+        p.line([(30, 58), (30, 20), (66, 12), (66, 50)], fill=ink, width=6)
+        p.ellipse((9, 51, 31, 69), fill=ink)
+        p.ellipse((46, 43, 67, 61), fill=ink)
+    elif key == "sources":
+        p.ellipse((10, 9, 70, 31), outline=ink, width=5)
+        for x in (12, 68):
+            p.line((x, 19, x, 61), fill=ink, width=5)
+        for y in (29, 49):
+            p.arc((10, y, 70, y+22), 0, 180, fill=ink, width=5)
+    elif key == "files":
+        p.rounded_rectangle((22, 8, 67, 55), radius=6, outline=ink, width=5)
+        p.line([(11, 24), (11, 68), (51, 68)], fill=ink, width=5)
+    elif key == "matching":
+        p.ellipse((9, 9, 71, 71), outline=ink, width=6)
+        p.line([(40, 21), (40, 40), (55, 49)], fill=ink, width=5)
+    else:
+        p.rectangle((6, 7, 23, 25), outline=ink, width=5)
+        p.line([(14, 25), (14, 60), (45, 60)], fill=ink, width=5)
+        p.line((14, 37, 45, 37), fill=ink, width=5)
+        for y in (28, 52):
+            p.rounded_rectangle((43, y, 72, y+17), radius=3, outline=ink, width=5)
+    return image.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def preference_icon(key: str, size: int = 18) -> ctk.CTkImage:
+    return ctk.CTkImage(light_image=preference_image(key, size, GOLD[0]),
+                        dark_image=preference_image(key, size, GOLD[1]), size=(size, size))

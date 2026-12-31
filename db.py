@@ -16,6 +16,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
+from archive_rules import artist_name
 from audio_tags import AUDIO_EXTS, FORMATS, read_embedded, write_embedded
 from cue_sheet import OUTPUT_MARKER
 
@@ -25,6 +26,7 @@ CREATE TABLE IF NOT EXISTS songs (
     unified_name TEXT NOT NULL,
     title TEXT NOT NULL,
     artist TEXT NOT NULL,
+    archive_artist TEXT NOT NULL DEFAULT '',
     album TEXT DEFAULT '',
     styles TEXT DEFAULT '[]',
     styles_text TEXT DEFAULT '',
@@ -135,6 +137,13 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
     # executescript 不自动开启事务。新建曲库只提交一次，已有完整索引时无需写锁。
     with conn:
         conn.executescript("BEGIN DEFERRED;\n" + SCHEMA_SQL)
+        # 不改变检索和标签使用的合唱名单。按第一歌手查找只需访问对应索引区间。
+        if not any(row[1] == "archive_artist" for row in conn.execute("PRAGMA table_info(songs)")):
+            conn.execute("ALTER TABLE songs ADD COLUMN archive_artist TEXT NOT NULL DEFAULT ''")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_songs_archive ON songs(archive_artist)")
+        if conn.execute("SELECT 1 FROM songs WHERE archive_artist='' LIMIT 1").fetchone():
+            conn.create_function("first_artist", 1, artist_name)
+            conn.execute("UPDATE songs SET archive_artist=first_artist(artist) WHERE archive_artist=''")
     return conn
 
 
@@ -151,13 +160,21 @@ def duplicate_candidates(db_path: Path, *, enabled: bool):
             return
         lock = Lock()
 
-        def find(duration_ms: int) -> list[Path]:
+        def find(duration_ms: int, names: set[str] | None = None) -> list[Path]:
             # 只在持锁期间读索引。不给同一时长的大批短音频逐一打开配套文件。
             try:
                 with lock:
                     rows = reader.execute(
                         "SELECT audio_path FROM songs WHERE duration_ms = ? LIMIT 9", (duration_ms,)
                     ).fetchall()
+                    # 用户改过分组，先前路径可能与当前规则不同。时长相同的候选太多、
+                    # 或容器时长有舍入差异时，按文件名索引补查，不枚举曲库目录。
+                    if names and (not rows or len(rows) > 8):
+                        placeholders = ",".join("?" for _ in names)
+                        rows = reader.execute(
+                            f"SELECT audio_path FROM songs WHERE unified_name IN ({placeholders}) LIMIT 9",
+                            tuple(names),
+                        ).fetchall()
             except sqlite3.OperationalError:
                 return []
             return [Path(row[0]) for row in rows] if len(rows) <= 8 else []
@@ -191,6 +208,7 @@ def upsert_song(conn: sqlite3.Connection, record: dict[str, Any], commit: bool =
         "unified_name": record.get("unified_name") or Path(norm_audio).stem,
         "title": record.get("title", ""),
         "artist": record.get("artist", ""),
+        "archive_artist": artist_name(record.get("artist") or "", record.get("primary_artist") or ""),
         "album": record.get("album", ""),
         "styles": styles_json,
         "styles_text": styles_text,
@@ -225,12 +243,12 @@ def upsert_song(conn: sqlite3.Connection, record: dict[str, Any], commit: bool =
     conn.execute(
         """
         INSERT INTO songs (
-            unified_name, title, artist, album, styles, styles_text,
+            unified_name, title, artist, archive_artist, album, styles, styles_text,
             language, release_year, duration_ms, source, lyric_source,
             has_lrc, has_cover, folder_path, audio_path, lrc_path,
             info_path, plain_lyrics, added_at
         ) VALUES (
-            :unified_name, :title, :artist, :album, :styles, :styles_text,
+            :unified_name, :title, :artist, :archive_artist, :album, :styles, :styles_text,
             :language, :release_year, :duration_ms, :source, :lyric_source,
             :has_lrc, :has_cover, :folder_path, :audio_path, :lrc_path,
             :info_path, :plain_lyrics, :added_at
@@ -239,6 +257,7 @@ def upsert_song(conn: sqlite3.Connection, record: dict[str, Any], commit: bool =
             unified_name = excluded.unified_name,
             title = excluded.title,
             artist = excluded.artist,
+            archive_artist = excluded.archive_artist,
             album = excluded.album,
             styles = excluded.styles,
             styles_text = excluded.styles_text,
@@ -273,6 +292,10 @@ def search_songs(
     style: str = "",
     keyword: str = "",
     include_lyrics: bool = False,
+    *,
+    album: str = "",
+    lyrics: str = "",
+    compact: bool = False,
 ) -> list[dict[str, Any]]:
     clauses: list[str] = []
     params: list[Any] = []
@@ -283,6 +306,12 @@ def search_songs(
     if artist.strip():
         clauses.append("artist LIKE ? ESCAPE '\\'")
         params.append(_escape_like(artist))
+    if album.strip():
+        clauses.append("album LIKE ? ESCAPE '\\'")
+        params.append(_escape_like(album))
+    if lyrics.strip():
+        clauses.append("plain_lyrics LIKE ? ESCAPE '\\'")
+        params.append(_escape_like(lyrics))
     if style.strip():
         clauses.append("(styles_text LIKE ? ESCAPE '\\' OR language LIKE ? ESCAPE '\\')")
         pat = _escape_like(style)
@@ -303,7 +332,10 @@ def search_songs(
             params.extend([kw, kw, kw, kw, kw])
 
     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-    sql = f"SELECT * FROM songs {where_sql} ORDER BY artist COLLATE NOCASE, title COLLATE NOCASE"
+    # 结果列表只取显示和定位需要的列，用户打开歌词时再读取长文本。
+    columns = ("id,title,artist,album,styles_text,release_year,duration_ms,has_lrc,folder_path,"
+               "audio_path,lrc_path,unified_name,styles,info_path" if compact else "*")
+    sql = f"SELECT {columns} FROM songs {where_sql} ORDER BY artist COLLATE NOCASE, title COLLATE NOCASE"
     rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
 
@@ -586,6 +618,7 @@ def rebuild_index_from_library(conn: sqlite3.Connection, library_dir: Path) -> i
                     "unified_name": data.get("unified_name") or audio_path.stem,
                     "title": data.get("title", ""),
                     "artist": data.get("artist", ""),
+                    "primary_artist": data.get("primary_artist", ""),
                     "album": data.get("album", ""),
                     "styles": data.get("styles") or [],
                     "language": data.get("language", ""),

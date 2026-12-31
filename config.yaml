@@ -14,6 +14,9 @@ naming:
   pattern: "{artist} - {title}"
   per_song_folder: true   # true: 每首歌单独建子文件夹
   artist_folder: false    # 按第一位歌手归档，可与每首歌独立建目录叠加
+  # archive_mode: smart   # flat / artist / letter / both / smart，未设置时沿用 artist_folder
+  artist_threshold: 5     # 智能混合模式下，达到此首数后可以建立独立歌手目录
+  upgrade_mode: manual    # manual 预览后确认，auto 达标自动迁移
 
 organize:
   supported_extensions:
@@ -39,8 +42,9 @@ organize:
   max_duration_diff_sec: 10.0 # 允许的最大时长误差秒数（默认 10 秒）
   move_source: true       # true: 入库后移动/重命名原文件；false: 复制保留原文件
   move_unmatched: true    # 未命中时移动到 unmatched/
-  conflict_policy: "skip" # 同名冲突策略：skip（跳过）/ overwrite（覆盖）/ rename（追加时间戳）
+  conflict_policy: "skip" # 同名冲突策略：skip（跳过）/ overwrite（覆盖）/ rename（追加编号）
   scrape_workers: 12      # 同时检索的歌曲数（1～16），设为 1 逐首检索
+  # scrape_sources 由「刮削与匹配」编辑并保存。省略时使用内置的四个来源。
   request_delay_sec: 0.35 # 每个工作线程检索两首歌之间的间隔秒数
   write_audio_tags: true  # 自动写入音频标签（歌名/歌手/专辑/风格/年份/封面/内嵌歌词）
   save_cover_file: false  # true: 额外保存一份同名封面图片 (<歌名>.jpg)

@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import copy
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +16,7 @@ import yaml
 
 from audio_tags import AUDIO_EXTS, LEGACY_EXTS
 from audio_tools import DEFAULT_BITRATE
+from scrape_sources import DEFAULT_SOURCES
 
 DEFAULT_SCRAPE_WORKERS = 12
 MAX_SCRAPE_WORKERS = 16
@@ -29,6 +32,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "pattern": "{artist} - {title}",
         "per_song_folder": True,
         "artist_folder": False,
+        "artist_threshold": 5,
+        "upgrade_mode": "manual",
     },
     "organize": {
         "supported_extensions": list(AUDIO_EXTS),
@@ -43,6 +48,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "move_unmatched": True,
         "conflict_policy": "skip",
         "scrape_workers": DEFAULT_SCRAPE_WORKERS,
+        "scrape_sources": copy.deepcopy(DEFAULT_SOURCES),
         "request_delay_sec": 0.35,
         "write_audio_tags": True,
         "save_cover_file": False,
@@ -74,6 +80,10 @@ def load_or_init_config(config_path: Path | None = None) -> tuple[dict[str, Any]
     cfg_file = config_path or (get_app_dir() / "config.yaml")
     if cfg_file.is_file():
         raw = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
+        if not isinstance(raw, dict) or any(
+            key in raw and not isinstance(raw[key], dict) for key in DEFAULT_CONFIG
+        ):
+            raise ValueError("配置应按 paths、naming、organize 和 ui 分组。")
         merged = deep_merge(DEFAULT_CONFIG, raw)
         # 仅迁移旧版默认列表。保存过分轨设置的配置采用用户当前指定的后缀。
         old = raw.get("organize") or {}
@@ -94,7 +104,14 @@ def save_config(cfg: dict[str, Any], config_path: Path | None = None) -> Path:
         "# 支持绝对路径（如 D:/MusicLibrary/input）或相对路径（相对程序所在目录）\n\n"
     )
     body = yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False, indent=2)
-    cfg_file.write_text(header + body, encoding="utf-8")
+    # 设置页一次提交多个分组。写入中断时保留上一次可用配置。
+    with tempfile.NamedTemporaryFile(dir=cfg_file.parent, delete=False) as tmp:
+        staged = Path(tmp.name)
+    try:
+        staged.write_text(header + body, encoding="utf-8")
+        os.replace(staged, cfg_file)
+    finally:
+        staged.unlink(missing_ok=True)
     return cfg_file
 
 
