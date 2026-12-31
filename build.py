@@ -127,6 +127,8 @@ def main() -> int:
         "--collect-data",
         "customtkinter",
         "--collect-all",
+        "pypinyin",
+        "--collect-all",
         "certifi",
         "--hidden-import",
         "mutagen.id3",
