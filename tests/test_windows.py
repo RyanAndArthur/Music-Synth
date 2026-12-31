@@ -1,6 +1,7 @@
 """使用临时配置验证图标、界面及可选签名，不接触用户的曲库和证书。"""
 
 import argparse
+import csv
 import os
 from pathlib import Path
 import struct
@@ -163,6 +164,7 @@ class DesktopTests(unittest.TestCase):
                 self.assertTrue(app.log_empty.winfo_ismapped())
                 self.assertTrue((Path(tmp) / "config.yaml").exists())
                 self._check_queue(app)
+                self._check_issues(app, Path(tmp))
             finally:
                 app.destroy()
 
@@ -196,3 +198,50 @@ class DesktopTests(unittest.TestCase):
             self.assertFalse(app.is_running)
             self.assertEqual(app.lbl_percent.cget("text"), "25%")
             self.assertEqual(app.lbl_progress.cget("text"), "整理已停止")
+
+    def _check_issues(self, app, root):
+        app.stop_event.clear()
+        app._set_running_state(True)
+        database = app.cfg["paths"]["database"]
+        path = root / "未匹配 (2).mp3"
+        path.write_bytes(b"sample")
+        issues = [
+            {"orig": "未匹配.mp3", "status": "未命中", "reason": "未找到匹配结果", "path": str(path)},
+            {"orig": "=1+1.mp3", "status": "网络异常", "reason": "超时, 请重试", "path": str(root / "=1+1.mp3")},
+        ]
+        with patch.object(app, "after"):
+            for n in (1234, 1235):
+                app.ui_queue.put(("library_count", (database, n)))
+            app.ui_queue.put(("library_count", ("another.db", 0)))
+            app.ui_queue.put(("issue", issues[0]))
+            app._poll_ui_queue()
+            self.assertTrue(app.is_running)
+            self.assertEqual(app.lbl_total_songs.cget("text"), "1,235 首")
+            self.assertEqual(app.batch_issues, issues[:1])
+            self.assertEqual(app.issues_tab.cget("state"), "normal")
+            app.ui_queue.put(("issue", issues[1]))
+            app.ui_queue.put(("done", {"total": 3, "ok": 1, "missed": 1, "errors": 1, "issues": issues}))
+            app._poll_ui_queue()
+        app.update()
+        self.assertTrue(app.issue_tree.winfo_ismapped())
+        self.assertEqual(len(app.issue_tree.get_children()), 2)
+        self.assertIn(str(path), app.issue_detail.get("1.0", "end"))
+        with patch("gui_app.subprocess.Popen") as launch:
+            app._locate_issue()
+            launch.assert_called_once_with(["explorer", f"/select,{path}"])
+        target = root / "待处理.csv"
+        with patch("gui_app.filedialog.asksaveasfilename", return_value=str(target)):
+            app._export_issues()
+        with target.open(encoding="utf-8-sig", newline="") as f:
+            header, first, second = csv.reader(f)
+        self.assertEqual(header, ["歌曲或文件", "状态", "原因", "文件位置"])
+        self.assertEqual(first[-1], str(path))
+        self.assertEqual(second[:3], ["'=1+1.mp3", "网络异常", "超时, 请重试"])
+        app.log_tab.invoke()
+        app._clear_log()
+        self.assertEqual(app.batch_issues, issues)
+        app._set_running_state(True)
+        self.assertFalse(app.batch_issues)
+        self.assertFalse(app.issue_tree.get_children())
+        self.assertEqual(app.issues_tab.cget("state"), "disabled")
+        app._set_running_state(False)
