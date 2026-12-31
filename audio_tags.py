@@ -90,6 +90,41 @@ def read_embedded(path: Path) -> Embedded:
     return info
 
 
+def read_backup(path: Path) -> Embedded:
+    """只在补缺时读取歌词和图片，避免完整曲库扫描时加载每份封面。"""
+    ext = path.suffix.lower()
+    if ext in FORMATS:
+        return read_embedded(path)
+    import mutagen
+
+    audio = mutagen.File(path)
+    if audio is None or not audio.tags:
+        raise ValueError("无可用标签")
+    info = Embedded(round(audio.info.length * 1000))
+    tags = audio.tags
+    if ext == ".mp3":
+        info.title, info.artist = str(tags.get("TIT2", "")), str(tags.get("TPE1", ""))
+        lyrics, images = tags.getall("USLT"), tags.getall("APIC")
+        info.lyrics = lyrics[0].text if lyrics else ""
+        info.cover = images[0].data if images else None
+    elif ext == ".m4a":
+        info.title, info.artist = tags["©nam"][0], tags["©ART"][0]
+        info.lyrics = tags.get("©lyr", [""])[0]
+        if tags.get("covr"):
+            info.cover = bytes(tags["covr"][0])
+    else:
+        info.title, info.artist = tags["title"][0], tags["artist"][0]
+        info.lyrics = tags.get("lyrics", [""])[0]
+        if ext == ".flac" and audio.pictures:
+            info.cover = audio.pictures[0].data
+        elif ext in (".ogg", ".opus") and tags.get("metadata_block_picture"):
+            import base64
+            from mutagen.flac import Picture
+
+            info.cover = Picture(base64.b64decode(tags["metadata_block_picture"][0])).data
+    return info
+
+
 def write_embedded(path: Path, styles: list[str], *, title: str = "", artist: str = "",
                    album: str = "", year: str = "", lyrics: str = "",
                    cover: tuple[bytes, str] | None = None, styles_only: bool = False, track: int = 0) -> None:

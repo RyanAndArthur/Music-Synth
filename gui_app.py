@@ -46,6 +46,7 @@ from db import (
 )
 from audio_tags import AUDIO_EXTS, FORMATS, read_embedded
 from archive_rules import MODES, archive_mode, preview_upgrades, apply_upgrades
+from batch_journal import BatchJournal, BatchState, batch_scope
 from organize_music import run_organize_batch
 from preferences import GROUPS, QUICK, Preferences, apply_quick
 from scrape_sources import normalize_sources
@@ -53,6 +54,7 @@ from version import APP_NAME, __version__
 
 FONT_FAMILY = ui.FONT
 SOURCE_DIR_MODE_HINT = "已开启「保存到源目录」，文件会保存在原歌曲旁"
+LOG_LINES = 2000
 
 
 def format_duration(ms: int) -> str:
@@ -158,7 +160,9 @@ class MusicLibraryApp(ctk.CTk):
         self.worker_thread: threading.Thread | None = None
         self.stop_event = threading.Event()
         self.is_running = False
+        self._logs_trimmed = False
         self.batch_issues: list[dict[str, str]] = []
+        self._saved_batch = BatchState()
 
         self.search_rows: list[dict[str, Any]] = []
         self.selected_song: dict[str, Any] = {}
@@ -173,6 +177,7 @@ class MusicLibraryApp(ctk.CTk):
         self._sync_organize_path_labels()
         self._refresh_sidebar_stats()
         self._show_page("organize")
+        self._restore_batch()
 
         self.after(100, self._poll_ui_queue)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -412,6 +417,8 @@ class MusicLibraryApp(ctk.CTk):
             command=self._start_organize_selected_files,
         )
         self.btn_pick_files.pack(side="left")
+        self.btn_resume = ctk.CTkButton(btn_row, text="继续上次", height=40, width=134,
+                                       command=lambda: self._start_organize_folder(action="resume"))
         self.btn_stop = ctk.CTkButton(
             btn_row, text="停止", height=40, width=84, state="disabled", **ui.DANGER,
             command=self._stop_organize,
@@ -477,10 +484,15 @@ class MusicLibraryApp(ctk.CTk):
     def _build_issues(self, panel: ctk.CTkFrame) -> None:
         self.issue_actions = ctk.CTkFrame(panel, fg_color="transparent")
         self.issue_actions.grid(row=0, column=1, padx=14, pady=10, sticky="e")
-        ctk.CTkButton(self.issue_actions, text="定位文件", width=86, command=self._locate_issue).pack(side="left")
-        ctk.CTkButton(self.issue_actions, text="导出清单", width=86, command=self._export_issues).pack(
-            side="left", padx=(8, 0)
-        )
+        self.retry_buttons = []
+        for label, action in (("重试选中", "retry"), ("全部重试", "retry_all")):
+            button = ctk.CTkButton(self.issue_actions, text=label, width=74,
+                                   command=lambda a=action: self._start_organize_folder(action=a))
+            button.pack(side="left", padx=(0, 5))
+            self.retry_buttons.append(button)
+        ctk.CTkButton(self.issue_actions, text="定位文件", width=74, command=self._locate_issue).pack(side="left")
+        ctk.CTkButton(self.issue_actions, text="导出清单", width=74, command=self._export_issues).pack(
+            side="left", padx=(5, 0))
         self.issue_body = ctk.CTkFrame(panel, fg_color="transparent")
         self.issue_body.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=14, pady=(0, 14))
         self.issue_body.grid_rowconfigure(0, weight=1)
@@ -740,8 +752,11 @@ class MusicLibraryApp(ctk.CTk):
     def _save_settings(self, cfg):
         save_config(cfg, self.cfg_path)
         db_changed = self.cfg["paths"]["database"] != cfg["paths"]["database"]
+        scope_changed = batch_scope(self.cfg, self.app_dir) != batch_scope(cfg, self.app_dir)
         self.cfg = cfg
         self._sync_organize_path_labels()
+        if scope_changed and not self.is_running:
+            self._restore_batch()
         if db_changed:
             self._refresh_sidebar_stats()
 
@@ -844,6 +859,12 @@ class MusicLibraryApp(ctk.CTk):
         self.log_empty.grid_remove()
         for level, lines in groupby(logs, key=lambda row: row[0]):
             self.log_box.insert("end", "".join(text + "\n" for _, text in lines), level)
+        first = int(self.log_box.index("end-1c").split(".")[0]) - LOG_LINES
+        if first > 1:
+            self.log_box.delete("1.0", f"{first}.0")
+            if not self._logs_trimmed:
+                self._logs_trimmed = True
+                self.log_tab.configure(text="最近日志")
         self.log_box.see("end")
         self.log_box.configure(state="disabled")
 
@@ -851,6 +872,8 @@ class MusicLibraryApp(ctk.CTk):
         self.log_box.configure(state="normal")
         self.log_box.delete("1.0", "end")
         self.log_empty.grid()
+        self._logs_trimmed = False
+        self.log_tab.configure(text="整理日志")
         self.log_box.configure(state="disabled")
 
     def _on_toggle_quick_options(self, key):
@@ -885,8 +908,35 @@ class MusicLibraryApp(ctk.CTk):
                 changed.append(key)
         return not changed or self._commit_quick(cfg, changed)
 
+    def _restore_batch(self, state: BatchState | None = None) -> None:
+        if state is None:
+            state = BatchJournal(self.app_dir, self.cfg, lambda msg: self._append_log("warn", msg)).read()
+            self._show_issues(False)
+            self.lbl_progress.configure(text="可继续上次整理" if state.pending else "准备就绪")
+        self._saved_batch = state
+        issues = [issue for issue, _ in state.failures]
+        if issues != self.batch_issues:
+            self.issue_tree.delete(*self.issue_tree.get_children())
+            self.batch_issues.clear()
+            self.issues_tab.configure(text="待处理  0", state="disabled")
+            if issues:
+                self._add_issues(issues)
+        self._sync_recovery_buttons()
+
+    def _sync_recovery_buttons(self) -> None:
+        busy = self.is_running or self._maintenance
+        remaining = len(self._saved_batch.pending)
+        if remaining:
+            self.btn_resume.configure(text=f"继续上次 · {remaining:,}", state="disabled" if busy else "normal")
+            self.btn_resume.pack(side="left", padx=(10, 0))
+        else:
+            self.btn_resume.pack_forget()
+        for button in self.retry_buttons:
+            button.configure(state="disabled" if busy or not self._saved_batch.failures else "normal")
+
     def _set_running_state(self, running: bool) -> None:
         self.is_running = running
+        self._sync_recovery_buttons()
         self._sync_organize_path_labels()
         if running:
             self._show_issues(False)
@@ -903,8 +953,17 @@ class MusicLibraryApp(ctk.CTk):
         self.btn_pick_files.configure(state="disabled" if running else "normal")
         self.btn_stop.configure(state="normal" if running else "disabled")
 
-    def _start_organize_folder(self, selected_files: list[Path] | None = None) -> None:
+    def _start_organize_folder(self, selected_files: list[Path] | None = None, *, action: str = "") -> None:
+        saved = self._saved_batch
         if self.is_running or self._maintenance or not self._sync_quick_paths_before_run():
+            return
+        if action and saved is not self._saved_batch:
+            return  # 同步快速路径期间已切换曲库
+        selection = self.issue_tree.selection()
+        if action == "retry" and not selection:
+            return
+        if not action and self._saved_batch.pending and not messagebox.askyesno(
+                "仍有未完成的整理", "开始新批次会替换上次的断点和待处理清单。确定要开始吗？", parent=self):
             return
         self.stop_event.clear()
         self._set_running_state(True)
@@ -912,23 +971,49 @@ class MusicLibraryApp(ctk.CTk):
         cfg_snapshot = copy.deepcopy(self.cfg)
         database = cfg_snapshot["paths"]["database"]
 
+        def log(level, message):
+            self.ui_queue.put(("log", (level, message)))
+
         def worker() -> None:
+            journal = BatchJournal(self.app_dir, cfg_snapshot, lambda msg: log("warn", msg))
+
+            def report(item):
+                journal.issue(item)
+                self.ui_queue.put(("issue", item))
+
+            def progress(cur, total, name):
+                journal.position = cur
+                self.ui_queue.put(("progress", (cur, total, name)))
+
             try:
-                res = run_organize_batch(
-                    cfg=cfg_snapshot,
-                    base_dir=self.app_dir,
-                    selected_files=selected_files,
-                    on_log=lambda lv, msg: self.ui_queue.put(("log", (lv, msg))),
-                    on_progress=lambda cur, tot, name: self.ui_queue.put(("progress", (cur, tot, name))),
-                    on_library_count=lambda total: self.ui_queue.put(("library_count", (database, total))),
-                    on_issue=lambda item: self.ui_queue.put(("issue", item)),
-                    on_queue=lambda files: self.ui_queue.put(("queue", files)),
-                    stop_event=self.stop_event,
-                )
-                self.ui_queue.put(("done", res))
+                files, tracks = selected_files, None
+                if action:
+                    index = int(selection[0]) if selection else 0
+                    journal.requested, journal.state = saved.select(cfg_snapshot, action, index)
+                    files = list(dict.fromkeys(Path(t.path) for t in journal.requested))
+                    tracks = {(Path(t.path), t.number) for t in journal.requested if t.number}
+                    # 恢复时可能已发布过未及记录的副本。采用手选模式，保留原件，避免覆盖或重复编号。
+                    cfg_snapshot["organize"].update(move_source=False, move_unmatched=False, conflict_policy="skip")
+                    if files:
+                        log("info", "继续整理或重试时保留原件，同名文件只补缺。")
+                    else:
+                        log("warn", "没有可重试的曲目，请核对文件位置、扫描设置或目录升级状态。")
+                if action and not files:
+                    journal.start([])
+                    res = {"total": 0}
+                else:
+                    res = run_organize_batch(
+                        cfg=cfg_snapshot, base_dir=self.app_dir, selected_files=files, resume_tracks=tracks,
+                        on_log=log, on_progress=progress, on_issue=report,
+                        on_library_count=lambda total: self.ui_queue.put(("library_count", (database, total))),
+                        on_queue=lambda names: self.ui_queue.put(("queue", names)),
+                        on_plan=journal.start, on_checkpoint=journal.checkpoint, stop_event=self.stop_event,
+                    )
             except Exception as exc:
-                self.ui_queue.put(("log", ("error", f"执行异常：{exc}")))
-                self.ui_queue.put(("done", {"ok": 0, "skipped": 0, "missed": 0, "errors": 1, "stopped": False, "total": 0}))
+                log("error", f"执行异常：{exc}")
+                res = {"errors": 1, "total": 0}
+            res["journal"] = (journal.scope, journal.finish())
+            self.ui_queue.put(("done", res))
 
         self.worker_thread = threading.Thread(target=worker, daemon=True)
         self.worker_thread.start()
@@ -952,7 +1037,7 @@ class MusicLibraryApp(ctk.CTk):
             self.lbl_progress.configure(text="正在等待当前歌曲完成后安全停止...")
 
     def _poll_ui_queue(self) -> None:
-        # 大量本地命中时分批让出主线程，保留全部日志，每批只刷新一次进度。
+        # 大量本地命中时分批让出主线程，每批只刷新一次进度。
         logs = []
         issues = []
         progress = library_count = done = None
@@ -1007,6 +1092,9 @@ class MusicLibraryApp(ctk.CTk):
             if self._closing:
                 self.destroy()
                 return
+            if "journal" in done:
+                scope, saved = done["journal"]
+                self._restore_batch(saved if scope == batch_scope(self.cfg, self.app_dir) else None)
             self._render_queue()
             if self.batch_issues:
                 self._show_issues(True)
@@ -1359,6 +1447,7 @@ class MusicLibraryApp(ctk.CTk):
             messagebox.showinfo("任务运行中", "请等待当前整理或曲库操作结束后重试。", parent=self)
             return
         self._maintenance = True
+        self._sync_recovery_buttons()
         self.btn_start.configure(state="disabled")
         self.btn_pick_files.configure(state="disabled")
         self.preferences.preview_button.configure(state="disabled")
@@ -1376,6 +1465,7 @@ class MusicLibraryApp(ctk.CTk):
 
     def _maintenance_done(self, finish, result, error):
         self._maintenance = False
+        self._sync_recovery_buttons()
         self.title(self._normal_title)
         self.btn_start.configure(state="normal")
         self.btn_pick_files.configure(state="normal")

@@ -147,8 +147,35 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _candidate_snapshot(reader: sqlite3.Connection, batch_size: int):
+    """大批量时只读一次候选路径，不缓存歌词、标签或封面。结果仍需逐一核实。"""
+    limit = min(batch_size * 4, 50_000)
+    if batch_size < 128 or reader.execute(
+        "SELECT 1 FROM songs LIMIT 1 OFFSET ?", (limit,)
+    ).fetchone():
+        return None
+
+    durations: dict[int, list[str]] = {}
+    names: dict[str, list[str]] = {}
+    for duration, name, path in reader.execute(
+        "SELECT duration_ms, unified_name, audio_path FROM songs LIMIT ?", (limit + 1,)
+    ):
+        # 第九个候选是溢出标记，避免大量等长录音占用不必要的内存。
+        for group in (durations.setdefault(duration, []), names.setdefault(name, [])):
+            if len(group) < 9:
+                group.append(path)
+
+    def find(duration_ms: int, hints: set[str] | None = None) -> list[Path]:
+        paths = durations.get(duration_ms, [])
+        if hints and (not paths or len(paths) > 8):
+            paths = [p for name in sorted(hints) for p in names.get(name, ())]
+        return [Path(p) for p in paths] if len(paths) <= 8 else []
+
+    return find
+
+
 @contextmanager
-def duplicate_candidates(db_path: Path, *, enabled: bool):
+def duplicate_candidates(db_path: Path, *, enabled: bool, batch_size: int = 0):
     """给预取线程只读的路径提示。旧库没有记录原始文件名，可按本地时长缩小范围。"""
     if not enabled:
         yield None
@@ -157,6 +184,10 @@ def duplicate_candidates(db_path: Path, *, enabled: bool):
         reader.execute("PRAGMA query_only = ON")
         if not reader.execute("SELECT 1 FROM songs LIMIT 1").fetchone():
             yield None
+            return
+        snapshot = _candidate_snapshot(reader, batch_size)
+        if snapshot is not None:
+            yield snapshot
             return
         lock = Lock()
 
@@ -195,12 +226,16 @@ def _dedup_styles(styles: Any) -> list[str]:
     return clean
 
 
-def upsert_song(conn: sqlite3.Connection, record: dict[str, Any], commit: bool = True) -> None:
+def upsert_song(conn: sqlite3.Connection, record: dict[str, Any], commit: bool = True,
+                *, verified_paths: bool = False) -> None:
     clean_styles = _dedup_styles(record.get("styles"))
     styles_json = json.dumps(clean_styles, ensure_ascii=False)
     styles_text = " / ".join(clean_styles)
 
-    norm_audio = normalize_storage_path(record.get("audio_path", ""))
+    # 仅本地查重已核实所有配套文件均为同一目录下的普通文件，并解析过实际路径。
+    # 其余调用（尤其是旧曲库和外部 JSON）仍须规范化每条路径。
+    normalize = str if verified_paths else normalize_storage_path
+    norm_audio = normalize(record.get("audio_path", ""))
     if not norm_audio:
         raise ValueError("audio_path 不能为空")
 
@@ -219,12 +254,12 @@ def upsert_song(conn: sqlite3.Connection, record: dict[str, Any], commit: bool =
         "lyric_source": record.get("lyric_source", ""),
         "has_lrc": 1 if record.get("has_lrc") else 0,
         "has_cover": 1 if record.get("has_cover") else 0,
-        "folder_path": normalize_storage_path(record.get("folder_path", "")) or str(Path(norm_audio).parent),
+        "folder_path": normalize(record.get("folder_path", "")) or str(Path(norm_audio).parent),
         "audio_path": norm_audio,
-        "lrc_path": normalize_storage_path(record.get("lrc_path", "")) if record.get("lrc_path") else "",
-        "info_path": normalize_storage_path(record.get("info_path", "")) if record.get("info_path") else "",
+        "lrc_path": normalize(record.get("lrc_path", "")) if record.get("lrc_path") else "",
+        "info_path": normalize(record.get("info_path", "")) if record.get("info_path") else "",
         "plain_lyrics": record.get("plain_lyrics", ""),
-        "added_at": record.get("added_at") or datetime.now().isoformat(timespec="seconds"),
+        "added_at": record.get("added_at"),
     }
 
     # Windows 大小写不敏感：检查是否已有仅大小写不同的同路径记录
@@ -232,6 +267,10 @@ def upsert_song(conn: sqlite3.Connection, record: dict[str, Any], commit: bool =
         "SELECT * FROM songs WHERE LOWER(audio_path) = LOWER(?)",
         (norm_audio,),
     ).fetchone()
+    if existing and (verified_paths or not values["added_at"]):
+        values["added_at"] = existing["added_at"]
+    if not values["added_at"]:
+        values["added_at"] = datetime.now().isoformat(timespec="seconds")
     # 与配套 JSON 一致时不写回相同记录，避免重复扫描触发逐首磁盘同步。
     if existing and all(existing[k] == v for k, v in values.items()):
         if commit:
