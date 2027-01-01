@@ -16,10 +16,17 @@ import yaml
 
 from audio_tags import AUDIO_EXTS, LEGACY_EXTS
 from audio_tools import DEFAULT_BITRATE
-from scrape_sources import DEFAULT_SOURCES
+from scrape_sources import DEFAULT_SOURCES, PROVIDERS
 
-DEFAULT_SCRAPE_WORKERS = 12
-MAX_SCRAPE_WORKERS = 16
+MAX_SCRAPE_WORKERS = 64
+
+
+def recommended_workers() -> int:
+    """联网以等待为主。保留单站并发和请求配额，避免仅按机器规格放大单站压力。"""
+    return min(32, max(12, (os.cpu_count() or 6) * 2))
+
+
+DEFAULT_SCRAPE_WORKERS = recommended_workers()
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "paths": {
@@ -48,6 +55,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "move_unmatched": True,
         "conflict_policy": "skip",
         "scrape_workers": DEFAULT_SCRAPE_WORKERS,
+        "parallel_sources": True,
+        "audio_workers": 0,
         "scrape_sources": copy.deepcopy(DEFAULT_SOURCES),
         "request_delay_sec": 0.35,
         "write_audio_tags": True,
@@ -89,6 +98,16 @@ def load_or_init_config(config_path: Path | None = None) -> tuple[dict[str, Any]
         old = raw.get("organize") or {}
         if "split_cue" not in old and set(old.get("supported_extensions") or ()) == set(LEGACY_EXTS):
             merged["organize"]["supported_extensions"] = list(AUDIO_EXTS)
+        # 升级旧版四源列表时只附加关闭的选项，保留现有名称、顺序、触发条件与开关。
+        sources = merged["organize"].get("scrape_sources")
+        if isinstance(sources, list) and all(isinstance(s, dict) for s in sources):
+            if all(any(s.get("key", s.get("kind")) == key for s in sources) for key in ("ne", "kg", "it", "lr")):
+                for key in ("dz", "mb"):
+                    item = PROVIDERS[key]
+                    if not any(s.get("key", s.get("kind")) == key or s.get("url") == item["url"]
+                               or str(s.get("name")).strip().casefold() == item["name"].casefold()
+                               for s in sources):
+                        sources.append(copy.deepcopy(item))
         return merged, cfg_file
 
     cfg = copy.deepcopy(DEFAULT_CONFIG)

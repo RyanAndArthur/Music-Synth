@@ -48,9 +48,11 @@ from archive_rules import (
     artist_name, preview_upgrades, sanitize_filename,
 )
 from audio_tags import AUDIO_EXTS, FORMATS, read_backup, read_embedded, write_embedded
-from audio_tools import ArchiveCopy, AudioError, BITRATES, DEFAULT_BITRATE, probe
+from audio_tools import ArchiveCopy, AudioError, BITRATES, DEFAULT_BITRATE, MAX_AUDIO_WORKERS, audio_worker_count, probe
 from cue_sheet import CueTrack, OUTPUT_MARKER, expand_cues
 from db import connect_db, duplicate_candidates, rebuild_index_from_library, upsert_song
+from deezer_source import search_deezer
+from musicbrainz_source import search_musicbrainz
 from scrape_pool import Cover, ScrapePool, ScrapeSession
 from scrape_sources import DEFAULT_SOURCES, PROVIDERS, ScrapeSource, normalize_sources, should_query
 
@@ -1009,7 +1011,8 @@ def query_song_multi_source(
     rejections: list[DurationRejection] = []
     if sources is None:
         sources = DEFAULT_SOURCES
-    adapters = {"ne": search_netease, "kg": search_kugou, "it": search_itunes_genre_and_meta, "lr": search_lrclib}
+    adapters = {"ne": search_netease, "kg": search_kugou, "it": search_itunes_genre_and_meta, "lr": search_lrclib,
+                "dz": search_deezer, "mb": search_musicbrainz}
     want_lyrics = any(s["enabled"] and "lyrics" in s["fields"] for s in sources)
 
     for q, sp1, sp2 in search_plans:
@@ -1018,16 +1021,26 @@ def query_song_multi_source(
 
         def lookup(src: ScrapeSource, client: requests.Session):
             rejected: list[DurationRejection] = []
+            # 备用目录只接受完整的身份提示，不能在短关键词重试时丢掉歌手或版本。
+            if src["kind"] in ("dz", "mb"):
+                # “Song 2” 的尾号也可能是歌名的一部分。只检索原始文件名或完整标签。
+                if (sp1, sp2) not in ((part1, part2), (tag_title, tag_artist)):
+                    return None, True, rejected
+                if not sp2 and (part2 or (tag_title and tag_artist)):
+                    return None, True, rejected
             candidate, reachable = adapters[src["kind"]](
                 q, sp1, sp2, client, local_duration_ms=local_duration_ms,
                 verify_duration=verify_duration, max_diff_ms=max_diff_ms,
                 rejections=rejected, source=src,
             )
+            if (src["kind"] in ("dz", "mb") and candidate and not sp2 and tag_artist
+                    and normalize_text(tag_artist) != normalize_text(candidate.artist)):
+                return None, reachable, rejected
             return candidate, reachable, rejected
 
         # 无条件来源可以同时发起。条件判断、拒绝原因和同分排序仍严格按偏好顺序。
         independent = {}
-        if isinstance(session, ScrapeSession) and session.pool.workers > 1:
+        if isinstance(session, ScrapeSession) and session.pool.parallel_sources:
             enabled = [s for s in sources if s["enabled"]]
             for src in enabled[1:]:
                 if src["when"] == "always":
@@ -1056,6 +1069,14 @@ def query_song_multi_source(
             rejections.extend(rejected)
             failed_lookup |= not reachable
             if candidate is None:
+                continue
+            if source["when"] == "cover" and (cands or best_meta):
+                # 补图不能替换当前曲目，也不能借用同名异曲的图片。
+                matched = max(cands, key=lambda c: c.match_score, default=best_meta)
+                if (matched and not matched.cover_url and candidate.cover_url
+                        and candidate.match_score >= 0.72 and _same_lyrics_target(candidate, matched)):
+                    matched.cover_url = candidate.cover_url
+                    available.add("cover")
                 continue
             if source["when"] == "lyrics":
                 # 改用较短关键词重试时，仍需核对上一次匹配的歌曲。
@@ -1929,6 +1950,12 @@ def run_organize_batch(
     workers = org_cfg.get("scrape_workers", DEFAULT_SCRAPE_WORKERS)
     if type(workers) is not int or not 1 <= workers <= MAX_SCRAPE_WORKERS:
         raise ValueError(f"同时刮削歌曲数必须是 1 到 {MAX_SCRAPE_WORKERS} 之间的整数")
+    audio_workers = org_cfg.get("audio_workers", 0)
+    if type(audio_workers) is not int or not 0 <= audio_workers <= MAX_AUDIO_WORKERS:
+        raise ValueError(f"音频并发数必须是 0 到 {MAX_AUDIO_WORKERS} 之间的整数")
+    parallel_sources = org_cfg.get("parallel_sources", True)
+    if type(parallel_sources) is not bool:
+        raise ValueError("多源并行必须为 true 或 false")
     write_tags = bool(org_cfg.get("write_audio_tags", True))
     save_cover_file = bool(org_cfg.get("save_cover_file", False))
     naming_pattern = naming_cfg.get("pattern", "{artist} - {title}")
@@ -2015,8 +2042,8 @@ def run_organize_batch(
     dur_desc = f"时长校验 ±{max_duration_diff_sec:.0f}s" if verify_duration else "不限时长"
     emit("info", f"共发现 {total} 首待整理歌曲（{mode_desc} | {folder_desc} | {dur_desc}）...")
 
-    workers = min(total, workers)
-    emit("info", f"同时检索最多 {workers} 首，每路间隔 {delay_sec:g} 秒，按扫描顺序入库。")
+    routing = "独立来源并行" if parallel_sources and workers > 1 else "逐个来源检索"
+    emit("info", f"同时检索最多 {min(total, workers)} 首，共享 {workers} 个联网名额，{routing}，每路间隔 {delay_sec:g} 秒。")
 
     probe_slots = BoundedSemaphore(2)
 
@@ -2112,8 +2139,8 @@ def run_organize_batch(
     # 音频任务单独限流。临时目录必须与目标位于同一分区，原地分轨沿用逐首暂存。
     slots = 0
     stage_copy = write_tags and not move_source and not compress and not save_to_source_dir
-    if (compress or track_count or stage_copy) and not save_to_source_dir and workers > 1:
-        slots = min(workers, 6 if compress or track_count else 3, max(1, (os.cpu_count() or 2) // 2))
+    if (compress or track_count or stage_copy) and not save_to_source_dir and total > 1 and (workers > 1 or audio_workers):
+        slots = audio_worker_count(total, audio_workers, copying=not (compress or track_count))
         emit("info", f"音频预处理最多 {slots} 路并行，仅预写临时副本。")
 
     def prepare(index: int, task: Path | CueTrack, result: _ScrapeResult | _LocalMatch):
@@ -2165,7 +2192,7 @@ def run_organize_batch(
     with (
         closing(connect_db(db_path)) as conn,
         duplicate_candidates(db_path, enabled=conflict_policy == "skip", batch_size=total) as indexed,
-        closing(ScrapePool(workers, delay_sec, stop_event)) as pool,
+        closing(ScrapePool(workers, delay_sec, stop_event, song_count=total, parallel_sources=parallel_sources)) as pool,
         TemporaryDirectory(prefix=".music-batch-", dir=library_dir) if slots else nullcontext() as staging,
         closing(pool.prepared(pool.scheduled(tasks, dispatch), slots, prepare,
                               skip=lambda result: isinstance(result, _LocalMatch))) as jobs,
@@ -2596,6 +2623,10 @@ def main() -> int:
     parser.add_argument("--no-duration-check", action="store_true", help="关闭歌曲时长匹配校验")
     parser.add_argument("--workers", type=int, choices=range(1, MAX_SCRAPE_WORKERS + 1),
                         help="本次同时刮削的歌曲数，设为 1 逐首检索")
+    parser.add_argument("--audio-workers", type=int, choices=range(MAX_AUDIO_WORKERS + 1),
+                        help="本次独立副本处理路数，0 按本机自动选择")
+    parser.add_argument("--parallel-sources", action=argparse.BooleanOptionalAction, default=None,
+                        help="并行查询互不依赖的来源")
     parser.add_argument("--max-duration-diff", type=float, default=0.0, help="允许最大时长误差秒数（如 10）")
     parser.add_argument("--reindex", action="store_true", help="扫描曲库目录重建 SQLite 检索库")
     args = parser.parse_args()
@@ -2609,6 +2640,10 @@ def main() -> int:
     org_cfg = cfg.setdefault("organize", {})
     if args.workers is not None:
         org_cfg["scrape_workers"] = args.workers
+    if args.audio_workers is not None:
+        org_cfg["audio_workers"] = args.audio_workers
+    if args.parallel_sources is not None:
+        org_cfg["parallel_sources"] = args.parallel_sources
     if args.in_place:
         org_cfg["save_to_source_dir"] = True
 

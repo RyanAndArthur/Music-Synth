@@ -19,8 +19,9 @@ from mutagen.id3 import ID3
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app_config import DEFAULT_CONFIG
+from app_config import DEFAULT_CONFIG, MAX_SCRAPE_WORKERS
 from audio_tags import read_embedded
+from audio_tools import MAX_AUDIO_WORKERS
 from organize_music import run_organize_batch
 
 
@@ -70,6 +71,7 @@ def benchmark(root, args):
 
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg["organize"].update(scrape_workers=args.workers, request_delay_sec=args.delay,
+                           audio_workers=args.audio_workers, parallel_sources=args.parallel_sources,
                            save_cover_file=True, compress_audio=args.compress)
     with patch.object(requests.Session, "get", fake_get):
         if args.repeat:
@@ -115,14 +117,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--songs", type=int, default=48)
     parser.add_argument("--workers", type=int, default=12)
+    parser.add_argument("--audio-workers", type=int, default=0, choices=range(MAX_AUDIO_WORKERS + 1))
+    parser.add_argument("--parallel-sources", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--latency-ms", type=float, default=40)
     parser.add_argument("--delay", type=float, default=0.35)
     parser.add_argument("--seconds", type=int, default=1, help="每首静音样本的秒数")
     parser.add_argument("--compress", action="store_true", help="生成双声道 WAV 并实际转码、回读校验 MP3，需 FFmpeg")
     parser.add_argument("--repeat", action="store_true", help="保留原文件，仅计时第二次整理并统计模拟请求")
     args = parser.parse_args()
-    if min(args.songs, args.seconds) < 1 or not 1 <= args.workers <= 16 or min(args.latency_ms, args.delay) < 0:
-        parser.error("歌曲数和时长须为正整数，并发数为 1～16，延迟与间隔须非负")
+    if min(args.songs, args.seconds) < 1 or not 1 <= args.workers <= MAX_SCRAPE_WORKERS or min(args.latency_ms, args.delay) < 0:
+        parser.error(f"歌曲数和时长须为正整数，并发数为 1～{MAX_SCRAPE_WORKERS}，延迟与间隔须非负")
     with tempfile.TemporaryDirectory() as tmp:
         elapsed = benchmark(Path(tmp), args)
     print(f"{args.songs} songs verified in {elapsed:.3f}s ({args.songs / elapsed:.2f} songs/s)")

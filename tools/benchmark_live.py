@@ -1,4 +1,4 @@
-"""真实接口小批量对照，默认不联网。每次试验使用独立临时曲库和未经修改的默认配置。
+"""真实接口小批量对照，默认不联网。每次使用独立临时曲库，除明确指定的参数外沿用项目默认配置。
 
 python tools/benchmark_live.py --live --project ../baseline --compare . --rounds 2 > results.jsonl
 
@@ -140,15 +140,28 @@ def inspect_library(root, expected, durations):
     return songs
 
 
-def run_stage(project, root, expected, durations):
+def run_stage(project, root, expected, durations, workers=None, parallel_sources=None, include_deezer=False):
     sys.path.insert(0, str(project))
     from app_config import DEFAULT_CONFIG
     from organize_music import SongMetadata, run_organize_batch
 
     cfg = copy.deepcopy(DEFAULT_CONFIG)
+    options = cfg["organize"]
+    if workers is not None:
+        options["scrape_workers"] = workers
+    if parallel_sources is not None:
+        if "parallel_sources" not in options:
+            raise ValueError("此版本不支持切换多源并行")
+        options["parallel_sources"] = parallel_sources
+    if include_deezer:
+        provider = next((s for s in options["scrape_sources"] if s["kind"] == "dz"), None)
+        if not provider:
+            raise ValueError("此版本不支持 Deezer")
+        provider.update(enabled=True, when="always")
     original = requests.Session.get
     calls = Counter()
     status = Counter()
+    active = peak_http = 0
     lock = threading.Lock()
     apple = "itunes.apple.com"
     init = SongMetadata.__init__
@@ -161,17 +174,23 @@ def run_stage(project, root, expected, durations):
                 durations[meta.source, meta.source_id] = meta.duration_ms
 
     def measured(session, url, **kwargs):
+        nonlocal active, peak_http
         host = urlsplit(url).hostname
         with lock:
             calls[host] += 1
             if host == apple and calls[host] > 20:
                 raise requests.RequestException("本轮 iTunes 请求超过测试预算")
+            active += 1
+            peak_http = max(peak_http, active)
         try:
             response = original(session, url, **kwargs)
         except requests.RequestException:
             with lock:
                 status["network_error"] += 1
             raise
+        finally:
+            with lock:
+                active -= 1
         with lock:
             status[response.status_code] += 1
         return response
@@ -200,6 +219,10 @@ def run_stage(project, root, expected, durations):
         "cpu_s": round(used, 5),
         "avg_cores": round(used / elapsed, 4),
         "peak_mib": round(peak, 2),
+        "workers": options.get("scrape_workers"),
+        "parallel_sources": options.get("parallel_sources"),
+        "include_deezer": include_deezer,
+        "peak_http": peak_http,
         "calls": sum(calls.values()),
         "hosts": calls,
         "http_status": status,
@@ -213,6 +236,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="允许调用默认元数据、歌词和封面接口")
     parser.add_argument("--cold-only", action="store_true", help="仅测试首次入库，省略复查和补缺")
+    parser.add_argument("--workers", type=int, help="覆盖测试项目的联网并发数")
+    parser.add_argument("--parallel-sources", action=argparse.BooleanOptionalAction, default=None,
+                        help="覆盖测试项目的多源并行设置")
+    parser.add_argument("--include-deezer", action="store_true", help="额外对每首曲目查询 Deezer")
     parser.add_argument("--project", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--compare", type=Path, help="可选的 B 版项目根目录")
     parser.add_argument("--rounds", type=int, choices=(1, 2, 3), default=1)
@@ -244,7 +271,10 @@ def main():
                             removed += 1
                     time.sleep(max(0, next_start - time.monotonic()))
                     with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
-                        report = pool.submit(run_stage, project, root, expected, durations).result()
+                        report = pool.submit(
+                            run_stage, project, root, expected, durations,
+                            args.workers, args.parallel_sources, args.include_deezer,
+                        ).result()
                     for song in report["songs"].values():
                         durations[song["source"], song["source_id"]] = song["source_duration_ms"]
                     if report["hosts"].get("itunes.apple.com"):

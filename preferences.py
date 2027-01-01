@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 import re
 import tkinter as tk
 from pathlib import Path
@@ -13,10 +14,10 @@ from typing import Callable
 import customtkinter as ctk
 
 import ui_theme as ui
-from app_config import DEFAULT_CONFIG, DEFAULT_SCRAPE_WORKERS, MAX_SCRAPE_WORKERS, resolve_app_path
+from app_config import DEFAULT_CONFIG, DEFAULT_SCRAPE_WORKERS, MAX_SCRAPE_WORKERS, recommended_workers, resolve_app_path
 from archive_rules import MODES, archive_mode, archive_path
 from audio_tags import AUDIO_EXTS
-from audio_tools import BITRATES, DEFAULT_BITRATE, tools_ready
+from audio_tools import BITRATES, DEFAULT_BITRATE, MAX_AUDIO_WORKERS, audio_worker_count, tools_ready
 from organize_music import SongMetadata, format_unified_name
 from scrape_sources import normalize_sources
 from source_editor import SourceEditor
@@ -530,6 +531,14 @@ class Preferences(ctk.CTkFrame):
             )
 
     def _build_matching(self, parent):
+        suggestion = self._line(
+            parent, f"本机建议 · {os.cpu_count() or 2} 个逻辑核心",
+            f"联网 {recommended_workers()} 路，多源并行。音频自动分配，转码最多 {audio_worker_count(100)} 路。"
+        )
+        self.recommend = ctk.CTkButton(suggestion, text="采用建议", width=92, height=30,
+                                        command=self._recommend, fg_color=ui.SELECTED, text_color=ui.GOLD)
+        self.recommend.pack(side="right")
+        self._rule(parent)
         columns = ctk.CTkFrame(parent, fg_color="transparent")
         columns.pack(fill="x")
         columns.grid_columnconfigure((0, 1), weight=1, uniform="match")
@@ -538,13 +547,10 @@ class Preferences(ctk.CTkFrame):
             side.grid(row=0, column=i, sticky="new", padx=(0, 12) if not i else (12, 0))
             ctk.CTkLabel(side, text=title, anchor="w", font=_font(14, True)).pack(fill="x", pady=6)
         workers = self._line(left, "同时检索", f"1–{MAX_SCRAPE_WORKERS} 首，设为 1 时逐首检索。", label_width=190)
-        ctk.CTkOptionMenu(
-            workers,
-            variable=self.v["scrape_workers"],
-            width=77,
-            values=[str(x) for x in range(1, MAX_SCRAPE_WORKERS + 1)],
-        ).pack(side="right")
+        ctk.CTkLabel(workers, text="首", width=27).pack(side="right")
+        ctk.CTkEntry(workers, textvariable=self.v["scrape_workers"], width=72, justify="center").pack(side="right")
         self._number(left, "request_delay_sec", "每路间隔", "检索两首歌之间的等待时间。")
+        self._switch(left, "parallel_sources", "多源并行", "同时查询独立来源，按列表顺序处理同分候选。", width=220)
         self._switch(right, "verify_duration", "校验歌曲时长", "减少现场版、剪辑版的错配。", width=210)
         self._number(right, "max_duration_diff_sec", "最大时长差", "过滤超出范围的候选歌曲。")
         self._rule(parent)
@@ -552,6 +558,11 @@ class Preferences(ctk.CTkFrame):
             parent, "write_audio_tags", "写入音频标签", "将歌曲信息、风格、封面及歌词写入支持的音频文件。"
         )
         self._switch(parent, "save_cover_file", "另存封面图片", "在歌曲旁额外保存同名 JPG 或 PNG 文件。")
+
+    def _recommend(self):
+        self.v["scrape_workers"].set(str(recommended_workers()))
+        self.v["parallel_sources"].set(True)
+        self.v["audio_workers"].set("自动")
 
     def _number(self, parent, key, label, hint):
         row = self._line(parent, label, hint, label_width=195)
@@ -569,6 +580,17 @@ class Preferences(ctk.CTkFrame):
             ctk.CTkLabel(body, text=title, anchor="w", font=_font(15, True), text_color=ui.GOLD).pack(fill="x")
             return body
 
+        perf = box("并行处理")
+        row = self._line(
+            perf, "音频并发",
+            f"自动时最多并行转码或分轨 {audio_worker_count(100)} 首，复制并写标签 {audio_worker_count(100, copying=True)} 首。"
+            "原地处理仍按顺序写入。", label_width=450,
+        )
+        self._controls["audio_workers"] = ctk.CTkOptionMenu(
+            row, variable=self.v["audio_workers"], width=118,
+            values=["自动", *(str(n) for n in range(1, MAX_AUDIO_WORKERS + 1))],
+        )
+        self._controls["audio_workers"].pack(side="right")
         cue = box("整轨分轨")
         self._switch(cue, "split_cue", "CUE 自动分轨", "按同目录 CUE 拆分，保留整轨和 CUE 原件。")
         self.cue_note = ctk.CTkLabel(cue, text="", text_color=ui.MUTED, anchor="w", font=_font(12))
@@ -603,6 +625,9 @@ class Preferences(ctk.CTkFrame):
             values["bitrate_kbps"] = f"{bitrate if bitrate in BITRATES else DEFAULT_BITRATE} kbps"
             if values.get("scrape_workers") not in range(1, MAX_SCRAPE_WORKERS + 1):
                 values["scrape_workers"] = DEFAULT_SCRAPE_WORKERS
+            values.setdefault("parallel_sources", True)
+            if values.get("audio_workers") not in range(1, MAX_AUDIO_WORKERS + 1):
+                values["audio_workers"] = "自动"
             if values["conflict_policy"] not in CONFLICTS:
                 values["conflict_policy"] = "skip"
             for key, var in self.v.items():
@@ -665,7 +690,9 @@ class Preferences(ctk.CTkFrame):
         compress = self._get("compress_audio")
         disabled = set()
         if source:
-            disabled.update(("library", "library_pick", "per_song_folder", "compress_audio"))
+            disabled.update(("library", "library_pick", "per_song_folder", "compress_audio", "audio_workers"))
+        if self._get("scrape_workers").strip() == "1":
+            disabled.add("parallel_sources")
         if source or compress:
             disabled.add("move_unmatched")
         if source or compress or not self._get("move_unmatched"):
@@ -771,8 +798,9 @@ class Preferences(ctk.CTkFrame):
             + " · "
             + CONFLICTS[get("conflict_policy")][0],
             "sources": "已启用 " + str(sum(s["enabled"] for s in self.sources.get_sources())) + " 个来源",
-            "matching": get("scrape_workers")
+            "matching": get("scrape_workers")[:3]
             + " 首并发 · "
+            + ("多源并行 · " if get("parallel_sources") and get("scrape_workers").strip() != "1" else "")
             + (
                 "时长误差 ≤ " + get("max_duration_diff_sec")[:6] + " 秒"
                 if get("verify_duration")
@@ -898,10 +926,17 @@ class Preferences(ctk.CTkFrame):
             except ValueError:
                 raise ValueError(f"{label}必须为大于等于 {minimum} 的数字。") from None
             org[key] = value
+        workers = get("scrape_workers").strip()
+        if not workers.isdecimal() or len(workers) > 2 or not 1 <= int(workers) <= MAX_SCRAPE_WORKERS:
+            raise ValueError(f"同时检索的歌曲数应在 1 到 {MAX_SCRAPE_WORKERS} 之间。")
+        audio = get("audio_workers")
+        if audio != "自动" and (not audio.isdecimal() or len(audio) > 2 or not 1 <= int(audio) <= MAX_AUDIO_WORKERS):
+            raise ValueError(f"音频并发应为自动或 1 到 {MAX_AUDIO_WORKERS}。")
         org.update(
             scrape_sources=normalize_sources(self.sources.get_sources()),
             supported_extensions=clean_extensions(get("supported_extensions")),
-            scrape_workers=int(get("scrape_workers")),
+            scrape_workers=int(workers),
+            audio_workers=0 if audio == "自动" else int(audio),
             conflict_policy=get("conflict_policy"),
             bitrate_kbps=int(get("bitrate_kbps").split()[0]),
         )

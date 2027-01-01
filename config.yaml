@@ -43,8 +43,10 @@ organize:
   move_source: true       # true: 入库后移动/重命名原文件；false: 复制保留原文件
   move_unmatched: true    # 未命中时移动到 unmatched/
   conflict_policy: "skip" # 同名冲突策略：skip（跳过）/ overwrite（覆盖）/ rename（追加编号）
-  scrape_workers: 12      # 同时检索的歌曲数（1～16），设为 1 逐首检索
-  # scrape_sources 由「刮削与匹配」编辑并保存。省略时使用内置的四个来源。
+  # scrape_workers: 32    # 同时检索 1～64 首，省略时按逻辑核心数推荐 12～32 首
+  parallel_sources: true  # 独立来源并行检索，仍按列表优先级选取同分候选
+  audio_workers: 0        # 0 按本机能力自动选择，1～16 手动指定副本、压缩和分轨并发
+  # scrape_sources 由「刮削与匹配」编辑并保存，Deezer 与 MusicBrainz 默认关闭。
   request_delay_sec: 0.35 # 每个工作线程检索两首歌之间的间隔秒数
   write_audio_tags: true  # 自动写入音频标签（歌名/歌手/专辑/风格/年份/封面/内嵌歌词）
   save_cover_file: false  # true: 额外保存一份同名封面图片 (<歌名>.jpg)

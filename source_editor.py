@@ -32,6 +32,8 @@ def _icon(kind: str) -> ctk.CTkImage:
             "kg": (("#E2EFFE", "#196CCA"), ("#212C3C", "#69B2FF")),
             "it": (("#F2E6FB", "#8545BD"), ("#32283C", "#C792FF")),
             "lr": (("#DEF5EE", "#087B68"), ("#1D3431", "#5FD6B1")),
+            "dz": (("#F3E4FF", "#853CE0"), ("#352348", "#BA86FF")),
+            "mb": (("#FFF0D9", "#94500D"), ("#382E22", "#F7BE76")),
         }
         bg, ink = colors[kind][dark]
         image = Image.new("RGBA", (128, 128))
@@ -50,6 +52,13 @@ def _icon(kind: str) -> ctk.CTkImage:
             pen.line((50, 60, 92, 49), fill=ink, width=6)
             for x, y in ((38, 89), (80, 78)):
                 pen.ellipse((x - 14, y - 10, x + 14, y + 10), outline=ink, width=6)
+        elif kind == "dz":
+            for x, h in zip(range(32, 101, 16), (28, 36, 24, 36, 28)):
+                pen.rounded_rectangle((x - 5, 57 - h, x + 5, 61 + h - abs(64 - x) // 2), radius=5, fill=ink)
+        elif kind == "mb":
+            pen.regular_polygon((64, 64, 42), n_sides=6, outline=ink, width=6)
+            for x, h in ((47, 9), (64, 21), (81, 14)):
+                pen.line((x, 64 - h, x, 64 + h), fill=ink, width=6)
         else:
             for y, end in ((36, 98), (54, 80), (72, 62), (90, 55)):
                 pen.line((30, y, end, y), fill=ink, width=6)
@@ -265,7 +274,7 @@ class SourceEditor(ctk.CTkFrame):
             text=(
                 "当前没有启用提供" + "或".join(missing) + "的来源。"
                 if missing
-                else "按顺序查询，综合匹配度和同步歌词选择结果。其他来源可以补齐缺失信息。"
+                else "同分时优先采用靠前的来源。Deezer 和 MusicBrainz 可补充歌曲信息与封面，建议仅在未匹配时查询。"
             ),
             text_color=ui.GOLD if missing else ui.MUTED,
         )

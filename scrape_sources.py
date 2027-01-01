@@ -54,6 +54,24 @@ DEFAULT_SOURCES: list[ScrapeSource] = [
         enabled=True,
         fields=["lyrics"],
     ),
+    dict(
+        key="dz",
+        kind="dz",
+        name="Deezer",
+        url="https://api.deezer.com/search/track",
+        when="empty",
+        enabled=False,
+        fields=["cover"],
+    ),
+    dict(
+        key="mb",
+        kind="mb",
+        name="MusicBrainz",
+        url="https://musicbrainz.org/ws/2/recording/",
+        when="empty",
+        enabled=False,
+        fields=["cover"],
+    ),
 ]
 PROVIDERS = {source["kind"]: source for source in DEFAULT_SOURCES}
 FIELDS = {"lyrics": "歌词", "cover": "封面", "genre": "风格", "language": "语言"}
