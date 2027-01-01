@@ -4,7 +4,7 @@
 
 ## 核心特性
 
-- **多源刮削与时长校验**支持配置网易云音乐、酷狗音乐、iTunes、LRCLIB、Deezer 和 MusicBrainz 的顺序、查询条件与采用字段。歌曲时长与歌词时间轴共同校验，默认允许 10 秒误差。
+- **多源刮削与时长校验**支持配置网易云音乐、酷狗音乐、iTunes、LRCLIB、Deezer、MusicBrainz 和 QQ 音乐的顺序、查询条件与采用字段。歌曲时长与歌词时间轴共同校验，默认允许 10 秒误差。
 - **支持「保存到源目录」与统一归档双模式**：
   - **保存到源目录（就地刮削）**：开启后只需选择 `input` 目录，递归遍历所有子文件夹，直接在每首歌原所在文件夹重命名并生成完全同名的 `.lrc`（歌词）、`.json`（歌曲信息）与 `.jpg`（封面图），不挪动目录层级；
   - **独立曲库归档**：支持按自定义模板（默认 `{artist} - {title}`）归档为每首歌独立子文件夹或单目录平铺，所有配套文件（`.mp3 / .lrc / .json / .jpg`）均与歌曲同名，多首混放永不覆盖。
@@ -34,6 +34,21 @@
 
 新增来源时，请使用可信且与所选接口类型兼容的搜索地址。搜索词会发给该地址，详情、歌词等独立请求仍使用所选平台的接口。完成编辑后还需保存设置。命令行和桌面共用 `organize.scrape_sources`，升级已有四源列表会保留原来的顺序、名称和开关。
 
+### QQ 音乐 OpenAPI 与成组识别
+
+QQ 音乐默认关闭。使用已获授权的应用，在「偏好设置 → 刮削与匹配 → QQ 音乐凭据」填写 AppID、AppKey 和客户端公网 IPv4，开启 QQ 音乐并保存。程序不会自动查询你的公网地址，网络出口变化时请更新。请求只发往固定的[官方接口](https://y.qq.com/music_developer/#/docs/openapi#/overview)，使用应用签名，不获取音乐音频。接口权限和额度取决于你的应用。
+
+- Windows 使用当前用户的凭据管理器。AppKey 不写进 YAML，换电脑后需要重新配置。同一 AppID 留空密钥可以保留原值，选择「清除本机凭据」后保存可删除凭据。命令行也可以同时设置环境变量 `MUSIC_SYNTH_QQ_APP_ID`、`MUSIC_SYNTH_QQ_APP_KEY`、`MUSIC_SYNTH_QQ_CLIENT_IP`。环境变量优先，启用时凭据面板只读。
+- 在「刮削数据源」把 QQ 音乐放到 iTunes 之前，选择「每次查询」，可用已确认的曲风减少额外请求。仅在缺字段时才查询的后备来源不提前分组。已有 QQ 音乐 MID 的录音每组最多 50 首查详情，普通本地文件无需手工填写 ID。
+- 同目录至少 3 首有共同专辑标签，或目录名可作为专辑名且文件从 01 起连续编号时，会尝试按专辑识别。演奏者不明时，要求整张专辑曲目一一对应、至少两首能核对歌名、每首时长差不超过 2 秒，且只有一个版本符合。无法确认会进入待处理清单，建议补充歌手标签或整张专辑重试。
+- 同一歌手至少 6 首不同曲目时，支持歌手目录、标签以及混放的「歌手 - 歌名」和「歌名 - 歌手」。只凭目录推测歌手时，整组都要验证成功。无法成组确认的散曲仍按原来的逐首流程核对。
+
+### 本地音乐资料库
+
+开启时长校验后，程序在当前 `library.db` 内记录可信匹配的文件摘要、来源 ID 和资料。保留数据库和原曲库，使用默认的同名跳过策略，即可在 30 天内向新目录再次导入相同原件。相同文件名或时长不足以判定为同一录音。已有目标仍优先走原有的快速查重，不为查重通读整首音频。
+
+复用前会核对原件 SHA-256、识别线索、来源与校验设置、歌词时间轴和封面摘要。来源返回的资料缺失、文件变动或校验不符时会重新查询。资料库从新整理的曲目开始积累，不会自动为旧曲库联网补查。数据库不额外保存一份封面或歌词正文，不能替代曲库备份。移动归档文件或直接改写标签后，原件摘要可能不再匹配。
+
 ### 批量刮削速度
 
 在「偏好设置 → 刮削与匹配 → 匹配与校验」选择「采用建议」并保存。新配置根据逻辑核心数的两倍推荐 12～32 路联网，已保存的并发数保持不变。**16 个逻辑核心**对应 32 路联网、开启多源并行、音频自动分配。建议按钮只更改这三项。
@@ -53,12 +68,13 @@
 python tools/benchmark_scrape.py --workers 12
 python tools/benchmark_scrape.py --workers 32 --songs 1000 --latency-ms 40
 python tools/benchmark_scrape.py --songs 240 --latency-ms 1 --delay 0
+python tools/benchmark_qq.py --songs 1000 --workers 32 --latency-ms 100 --delay 0.35
 python tools/benchmark_scrape.py --compress --seconds 12 --songs 24 --latency-ms 2 --delay 0
 ```
 
 真实接口对照需要单独指定 `--live`。例如在本项目中运行 `python tools/benchmark_live.py --live --project ../baseline --compare . --rounds 2`，其中 `../baseline` 是待对照的旧版源码目录。脚本在独立临时目录用静音 WAV 测试首次联网、再次核对以及移走外置歌词后的补缺，校验曲目、标签、歌词和封面。每阶段记录耗时、进程 CPU 秒数、峰值内存、请求数和实际峰值并发，不读取个人曲库，也不请求歌曲音频。
 
-对当前版本单独运行 `python tools/benchmark_live.py --live --cold-only --workers 32 --rounds 2` 可只测首次联网。追加 `--no-parallel-sources` 可对照逐源查询，追加 `--include-deezer` 会额外向 Deezer 发送每首歌的查询。独立启动多次联网测试时请给站点留出配额恢复时间。
+对当前版本单独运行 `python tools/benchmark_live.py --live --cold-only --workers 32 --rounds 2` 可只测首次联网。将 `--cold-only` 换成 `--reimport` 可比较首次联网和原件重新导入新目标目录。追加 `--no-parallel-sources` 可对照逐源查询，追加 `--include-deezer` 会额外向 Deezer 发送每首歌的查询。独立启动多次联网测试时请给站点留出配额恢复时间。上面的 `benchmark_qq.py` 只模拟凭据和网络传输，实际执行签名、匹配、写入与回读校验。
 
 ### 查看收录进度和待处理歌曲
 
@@ -208,6 +224,10 @@ music-library-tool/
 ├── archive_rules.py    # 目录规则、升级预检和迁移
 ├── source_editor.py    # 刮削数据源编辑器
 ├── scrape_sources.py   # 来源配置、字段与查询条件
+├── qq_credentials.py   # Windows 本机凭据与环境变量
+├── qq_source.py        # QQ 音乐签名与资料接口
+├── qq_batch.py         # 按 MID、专辑及歌手成组识别
+├── recording_catalog.py # 已验证录音索引与跨批复用
 ├── assets/MusicLibrary.ico  # 多尺寸 Windows 图标
 ├── organize_music.py   # 多源联网检索、递归扫描、标签写入与统一命名引擎
 ├── scrape_pool.py      # 批量并发检索、站点限流退避及封面复用

@@ -6,6 +6,8 @@ from copy import deepcopy
 from typing import TypedDict
 from urllib.parse import urlsplit
 
+QQ_URL = "https://qplaycloud.y.qq.com/rpc_proxy/fcgi-bin/music_open_api.fcg"
+
 
 class ScrapeSource(TypedDict):
     key: str
@@ -72,6 +74,10 @@ DEFAULT_SOURCES: list[ScrapeSource] = [
         enabled=False,
         fields=["cover"],
     ),
+    dict(
+        key="qq", kind="qq", name="QQ音乐", url=QQ_URL, when="always", enabled=False,
+        fields=["lyrics", "cover", "genre", "language"],
+    ),
 ]
 PROVIDERS = {source["kind"]: source for source in DEFAULT_SOURCES}
 FIELDS = {"lyrics": "歌词", "cover": "封面", "genre": "风格", "language": "语言"}
@@ -118,7 +124,9 @@ def normalize_sources(value: object = None) -> list[ScrapeSource]:
         name = item.get("name", provider["name"])
         url = item.get("url", provider["url"])
         when = item.get("when", provider["when"])
-        enabled = item.get("enabled", True)
+        enabled = item.get("enabled", kind != "qq")
+        if kind == "qq" and (key != "qq" or url != QQ_URL):
+            raise ValueError("QQ 音乐只允许使用内置的官方 OpenAPI 地址。")
         fields = item.get("fields", provider["fields"])
         if (
             not isinstance(key, str)

@@ -148,6 +148,8 @@ class ScrapePool:
         self._json: OrderedDict[tuple, tuple[float, Any]] = OrderedDict()
         self.cache_hits = 0
         self._executor = ThreadPoolExecutor(max_workers=self.song_workers, thread_name_prefix="scrape")
+        # 单曲任务可以等待自己的整组查询，不能共用同一个执行队列。
+        self._groups = ThreadPoolExecutor(max_workers=min(workers, 4), thread_name_prefix="catalog")
         # 来源任务可以等待独立字段，不能和字段共用一个线程池。
         self._sources = ThreadPoolExecutor(max_workers=min(workers, 32), thread_name_prefix="source")
         self._aux = ThreadPoolExecutor(max_workers=max(1, min(workers - 1, 32)), thread_name_prefix="metadata")
@@ -251,8 +253,8 @@ class ScrapePool:
 
         return (self._sources if source else self._aux).submit(run)
 
-    def _run(self, fn: Callable[[T, ScrapeSession], R], item: T) -> R:
-        session = self._session()
+    def _run(self, fn: Callable[[T, ScrapeSession], R], item: T, group: bool = False) -> R:
+        session = self._session(auxiliary=group)
         if self.stop.is_set():
             raise CancelledError
         session.limited_hosts = set()
@@ -269,6 +271,9 @@ class ScrapePool:
 
     def submit(self, fn: Callable[[T, ScrapeSession], R], item: T) -> Future[R]:
         return self._executor.submit(self._run, fn, item)
+
+    def submit_group(self, fn: Callable[[T, ScrapeSession], R], item: T) -> Future[R]:
+        return self._groups.submit(self._run, fn, item, True)
 
     def scheduled(self, items: Sequence[T], dispatch: Callable[[T], Future[R]]) -> Iterator[tuple[T, Future[R]]]:
         # 纯本地结果不用线程切换。慢检索尚未完成时让后面的独立任务先跑，写盘仍按序。
@@ -352,6 +357,7 @@ class ScrapePool:
         if self._owns_stop:
             self.stop.set()
         self._executor.shutdown(wait=True, cancel_futures=True)
+        self._groups.shutdown(wait=True, cancel_futures=True)
         self._sources.shutdown(wait=True, cancel_futures=True)
         self._aux.shutdown(wait=True, cancel_futures=True)
         for session in self._sessions + self._aux_sessions:

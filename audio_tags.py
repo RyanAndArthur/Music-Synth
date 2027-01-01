@@ -32,6 +32,7 @@ class Embedded:
     genre: str = ""
     lyrics: str = ""
     cover: bytes | None = None
+    track: int = 0
 
 
 def _id3(path: Path) -> ID3:
@@ -68,6 +69,10 @@ def read_embedded(path: Path) -> Embedded:
             return " / ".join(map(str, val))
         return str(val).replace("\0", " / ").strip()
 
+    value = text("Track" if ext in APE_TAGS else "WM/TrackNumber" if ext == ".wma" else "TRCK")
+    number = value.partition("/")[0].strip()
+    if number.isdecimal() and len(number) <= 4:
+        info.track = int(number)
     if ext in APE_TAGS:
         info.title, info.artist, info.album = text("Title"), text("Artist"), text("Album")
         info.year, info.genre, info.lyrics = text("Year"), text("Genre"), text("Lyrics")

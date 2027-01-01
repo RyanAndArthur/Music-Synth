@@ -34,7 +34,8 @@ class ParallelSettingsTests(unittest.TestCase):
             self.assertEqual(org["audio_workers"], 0)
             sources = org["scrape_sources"]
             self.assertEqual(sources[:4], legacy)
-            self.assertEqual([(s["kind"], s["enabled"]) for s in sources[4:]], [("dz", False), ("mb", False)])
+            self.assertEqual([(s["kind"], s["enabled"]) for s in sources[4:]],
+                             [("dz", False), ("mb", False), ("qq", False)])
             sources[-2].update(enabled=True, when="cover")
             save_config(cfg, path)
             self.assertEqual(load_or_init_config(path)[0], cfg)

@@ -102,7 +102,7 @@ def load_or_init_config(config_path: Path | None = None) -> tuple[dict[str, Any]
         sources = merged["organize"].get("scrape_sources")
         if isinstance(sources, list) and all(isinstance(s, dict) for s in sources):
             if all(any(s.get("key", s.get("kind")) == key for s in sources) for key in ("ne", "kg", "it", "lr")):
-                for key in ("dz", "mb"):
+                for key in ("dz", "mb", "qq"):
                     item = PROVIDERS[key]
                     if not any(s.get("key", s.get("kind")) == key or s.get("url") == item["url"]
                                or str(s.get("name")).strip().casefold() == item["name"].casefold()

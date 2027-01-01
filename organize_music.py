@@ -28,12 +28,12 @@ import stat
 import time
 import wave
 from collections.abc import Callable, Iterator
-from concurrent.futures import CancelledError, Future, wait
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
 from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import BoundedSemaphore, Event
+from threading import BoundedSemaphore, Event, Lock
 from typing import Any
 
 import requests
@@ -53,6 +53,10 @@ from cue_sheet import CueTrack, OUTPUT_MARKER, expand_cues
 from db import connect_db, duplicate_candidates, rebuild_index_from_library, upsert_song
 from deezer_source import search_deezer
 from musicbrainz_source import search_musicbrainz
+import qq_batch
+import qq_credentials
+import qq_source
+from recording_catalog import RecordingCatalog, fingerprint, hint_key
 from scrape_pool import Cover, ScrapePool, ScrapeSession
 from scrape_sources import DEFAULT_SOURCES, PROVIDERS, ScrapeSource, normalize_sources, should_query
 
@@ -136,6 +140,8 @@ class SongMetadata:
     match_score: float = 0.0
     primary_artist: str = ""
     track_number: int = 0
+    source_duration_ms: int = 0
+    source_ids: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -157,6 +163,10 @@ class _ScrapeResult:
     archive_copy: ArchiveCopy | None = None
     prepared: Path | None = None
     notices: list[str] = dataclasses.field(default_factory=list)
+    hint: str = ""
+    digest: str = ""
+    reused: bool = False
+    grouped: bool = False
 
 
 @dataclasses.dataclass
@@ -177,6 +187,18 @@ class _Lookup:
     duration: int
     name: str
     partial: _LocalMatch | None
+    index: int = 0
+    hint: str = ""
+    previous: sqlite3.Row | None = None
+    group: _Group | None = None
+    album_required: bool = False
+
+
+@dataclasses.dataclass
+class _Group:
+    members: list[qq_batch.Hint]
+    lock: Lock = dataclasses.field(default_factory=Lock)
+    future: Future | None = None
 
 
 class _IncompleteLookup(Exception):
@@ -248,7 +270,7 @@ def parse_song_name(raw_name: str) -> tuple[str, str]:
     return name, ""
 
 
-def read_audio_hints(audio_path: Path) -> tuple[str, str, int]:
+def read_audio_hints(audio_path: Path, *, extra: dict | None = None) -> tuple[str, str, int]:
     """
     读取原音频文件自带的内嵌标题、歌手标签与精确本地时长（毫秒）。
     对 APEv2、ASF 和内嵌 ID3 使用相应的容器读取器。
@@ -261,12 +283,19 @@ def read_audio_hints(audio_path: Path) -> tuple[str, str, int]:
 
         if audio_path.suffix.lower() in FORMATS:
             info = read_embedded(audio_path)
+            if extra is not None:
+                extra.update(album=info.album, track=info.track)
             return info.title, info.artist, info.duration_ms
         easy = mutagen.File(audio_path, easy=True)
         if easy is not None:
             if getattr(easy, "info", None) and getattr(easy.info, "length", 0):
                 duration_ms = int(round(easy.info.length * 1000))
             tags = easy.tags or {}
+            if extra is not None:
+                album = tags.get("album") or [""]
+                track = tags.get("tracknumber") or [""]
+                number = str(track[0]).partition("/")[0].strip()
+                extra.update(album=str(album[0]), track=int(number) if number.isdecimal() and len(number) <= 4 else 0)
             t_val = tags.get("title")
             a_val = tags.get("artist")
             if isinstance(t_val, list) and t_val:
@@ -965,6 +994,7 @@ def query_song_multi_source(
     verify_duration: bool = True,
     max_duration_diff_sec: float = 10.0,
     *, sources: list[ScrapeSource] | None = None,
+    qq_client: qq_source.QQClient | None = None, qq_row: dict | None = None,
 ) -> tuple[SongMetadata | None, str, bool, str]:
     """
     结合文件名、音频内嵌标签与精确时长执行多源查询。
@@ -1002,6 +1032,10 @@ def query_song_multi_source(
         if tag_artist:
             add_plan(tag_title, tag_title, "")
 
+    verified = qq_source.from_row(qq_row) if qq_row else None
+    if verified:
+        # 由整组确认的演奏者和版本也约束其他来源，不能用同名歌曲替换。
+        search_plans = [(f"{verified.title} {verified.artist}", verified.title, verified.artist)]
     if not search_plans:
         return None, raw_name, False, ""
 
@@ -1012,7 +1046,7 @@ def query_song_multi_source(
     if sources is None:
         sources = DEFAULT_SOURCES
     adapters = {"ne": search_netease, "kg": search_kugou, "it": search_itunes_genre_and_meta, "lr": search_lrclib,
-                "dz": search_deezer, "mb": search_musicbrainz}
+                "dz": search_deezer, "mb": search_musicbrainz, "qq": qq_source.search_qq}
     want_lyrics = any(s["enabled"] and "lyrics" in s["fields"] for s in sources)
 
     for q, sp1, sp2 in search_plans:
@@ -1022,18 +1056,25 @@ def query_song_multi_source(
         def lookup(src: ScrapeSource, client: requests.Session):
             rejected: list[DurationRejection] = []
             # 备用目录只接受完整的身份提示，不能在短关键词重试时丢掉歌手或版本。
-            if src["kind"] in ("dz", "mb"):
+            if not verified and src["kind"] in ("dz", "mb", "qq"):
                 # “Song 2” 的尾号也可能是歌名的一部分。只检索原始文件名或完整标签。
                 if (sp1, sp2) not in ((part1, part2), (tag_title, tag_artist)):
                     return None, True, rejected
                 if not sp2 and (part2 or (tag_title and tag_artist)):
                     return None, True, rejected
+            params = {}
+            if src["kind"] == "qq":
+                if qq_client is None:
+                    return None, False, rejected
+                params.update(client=qq_client, row=qq_row)
             candidate, reachable = adapters[src["kind"]](
                 q, sp1, sp2, client, local_duration_ms=local_duration_ms,
                 verify_duration=verify_duration, max_diff_ms=max_diff_ms,
-                rejections=rejected, source=src,
+                rejections=rejected, source=src, **params,
             )
-            if (src["kind"] in ("dz", "mb") and candidate and not sp2 and tag_artist
+            if verified and candidate and not _same_lyrics_target(verified, candidate):
+                return None, reachable, rejected
+            if (src["kind"] in ("dz", "mb", "qq") and candidate and not sp2 and tag_artist
                     and normalize_text(tag_artist) != normalize_text(candidate.artist)):
                 return None, reachable, rejected
             return candidate, reachable, rejected
@@ -1070,6 +1111,12 @@ def query_song_multi_source(
             failed_lookup |= not reachable
             if candidate is None:
                 continue
+            if candidate.source_id:
+                candidate.source_ids[source["key"]] = str(candidate.source_id)
+            if kind == "qq" and source["when"] == "genre" and (cands or best_meta):
+                matched = max(cands, key=lambda c: c.match_score, default=best_meta)
+                if matched and not _same_lyrics_target(candidate, matched):
+                    continue
             if source["when"] == "cover" and (cands or best_meta):
                 # 补图不能替换当前曲目，也不能借用同名异曲的图片。
                 matched = max(cands, key=lambda c: c.match_score, default=best_meta)
@@ -1102,6 +1149,15 @@ def query_song_multi_source(
                     available.add("lyrics")
                 continue
             cands.append(candidate)
+            if qq_client:
+                # 新来源有风格但与最佳候选身份不同，仍应让后续来源为最佳候选补查。
+                leader = max(cands, key=lambda c: c.match_score)
+                aligned = [c for c in cands if _same_lyrics_target(c, leader)]
+                available = {"info"}
+                for field, attr in (("lyrics", "synced_lyrics"), ("genre", "styles"), ("cover", "cover_url")):
+                    if any(getattr(c, attr) and (c is leader or c.match_score >= .72) for c in aligned):
+                        available.add(field)
+                continue
             available.add("info")
             if candidate.synced_lyrics:
                 available.add("lyrics")
@@ -1122,6 +1178,14 @@ def query_song_multi_source(
                 if not same_song or other.match_score < 0.72:
                     continue
                 same_recording = _same_lyrics_target(top, other)
+                if qq_client and not same_recording:
+                    continue
+                if (same_recording and top.duration_ms and other.duration_ms
+                        and abs(top.duration_ms - other.duration_ms) <= min(max_diff_ms, 3000)
+                        and (not top.album or not other.album or normalize_text(top.album) == normalize_text(other.album))):
+                    top.source_ids.update(other.source_ids)
+                    if not top.album:
+                        top.album = other.album
                 if same_recording and not top.synced_lyrics and other.synced_lyrics:
                     if is_lrc_compatible_with_duration(other.synced_lyrics, local_duration_ms, verify_duration, max_diff_ms):
                         top.synced_lyrics = other.synced_lyrics
@@ -1163,6 +1227,7 @@ def query_song_multi_source(
                 break
 
     if best_meta is not None:
+        best_meta.source_duration_ms = best_meta.duration_ms
         if local_duration_ms > 0:
             best_meta.duration_ms = local_duration_ms
         best_meta.styles = infer_extra_styles(best_meta)
@@ -1849,6 +1914,8 @@ def _write_sidecars_and_upsert(
             "source": meta.source,
             "lyric_source": meta.lyric_source,
             "source_id": meta.source_id,
+            "source_ids": meta.source_ids,
+            "source_duration_ms": meta.source_duration_ms,
             "match_score": meta.match_score,
             "cover_url": meta.cover_url,
             "cover_file": cover_saved_name,
@@ -1927,6 +1994,19 @@ def run_organize_batch(
     org_cfg = cfg.get("organize", {})
     sources = normalize_sources(org_cfg.get("scrape_sources"))
     source_fields = {field for s in sources if s["enabled"] for field in s["fields"]}
+    active = [s for s in sources if s["enabled"]]
+    qq = next((s for s in active if s["kind"] == "qq"), None)
+    qq_client = None
+    scope = ""
+    if qq:
+        credentials = qq_credentials.load_credentials()
+        if not credentials:
+            raise ValueError("已启用 QQ 音乐，请在偏好设置中保存本机凭据，或关闭此来源。")
+        qq_client = qq_source.QQClient(credentials.app_id, credentials.app_key,
+                                       credentials.device_id, credentials.client_ip)
+        scope = credentials.app_id
+    # 条件来源不能在判断是否缺少字段之前发请求。
+    group_enabled = bool(qq and (qq == active[0] or qq["when"] == "always"))
 
     supported_exts = {e.lower() for e in org_cfg.get("supported_extensions", AUDIO_EXTS)}
     split_cue = bool(org_cfg.get("split_cue", True))
@@ -2060,15 +2140,78 @@ def run_organize_batch(
 
     max_diff_ms = round(max_duration_diff_sec * 1000)
 
+    preflight = {}
+    grouped: dict[int, _Group] = {}
+    positions = iter(range(total))
+
+    def inspect(index: int):
+        task = tasks[index]
+        src = task.source if isinstance(task, CueTrack) else task
+        try:
+            before = src.stat()
+        except OSError:
+            return None  # 交由原有的逐首错误处理报告具体路径
+        if isinstance(task, CueTrack):
+            hint = qq_batch.Hint(index, task.sheet, task.title, task.artist, task.album, task.number,
+                                 round(task.duration * 1000))
+        else:
+            extra = {}
+            title, artist, duration = read_audio_hints(src, extra=extra)
+            hint = qq_batch.Hint(index, src, title, artist, extra.get("album", ""), extra.get("track", 0), duration)
+        return before, hint
+
+    def plan_groups():
+        emit("info", "正在核对本地曲序、专辑和歌手，准备 QQ 音乐批量查询…")
+        hints = []
+        with ThreadPoolExecutor(max_workers=min(8, workers, total), thread_name_prefix="tags") as readers:
+            for start in range(0, total, 128):
+                if pool.stop.is_set():
+                    return
+                for pair in readers.map(inspect, range(start, min(total, start + 128))):
+                    if not pair:
+                        continue
+                    before, hint = pair
+                    key = hint_key(hint.path, before.st_size, hint.title, hint.artist, hint.duration_ms,
+                                   hint.album, hint.track) if not isinstance(tasks[hint.index], CueTrack) else ""
+                    previous = catalog.find(key)
+                    mid = catalog.known_mid(previous)
+                    if mid:
+                        hint = dataclasses.replace(hint, mid=mid, title=previous["title"], artist=previous["artist"],
+                                                   album=previous["album"])
+                    hints.append(hint)
+                    preflight[hint.index] = (before, pair[1], key, mid)
+        groups = qq_batch.groups(hints)
+        for members in groups:
+            group = _Group(members)
+            for h in members:
+                grouped[h.index] = group
+        emit("info", f"QQ 音乐可分组识别 {len(grouped)} 首，共 {len(groups)} 组，已入库的完整曲目仍优先本地核对。")
+
+    def lookup_group(members, session):
+        session.begin_lookup()
+        return qq_batch.identify(members, qq_client, session, pool.stop, max_diff_ms=max_diff_ms)
+
     def dispatch(task: Path | CueTrack) -> Future:
         # 本地检查就在调度线程完成，不占用联网队列，也不会被音源冷却拖住。
+        index = next(positions)
+        group = grouped.pop(index, None)
         src = task.source if isinstance(task, CueTrack) else task
-        before = src.stat()
-        if isinstance(task, CueTrack):
+        key = ""
+        album_required = False
+        if index in preflight:
+            before, hint, key, mid = preflight.pop(index)
+            album_required = (selected_files is not None or resume_tracks is not None) and qq_batch.needs_album_context(hint)
+            if not _unchanged(src, before):
+                raise ValueError("预读后源文件已更改，已保留原件")
+            title, artist, duration = hint.title, hint.artist, hint.duration_ms
+            name = (" - ".join(filter(None, (title, artist))) if title else "") if isinstance(task, CueTrack) else src.stem
+        elif isinstance(task, CueTrack):
+            before = src.stat()
             title, artist = task.title, task.artist
             duration = round(task.duration * 1000)
             name = " - ".join(filter(None, (title, artist))) if title else ""
         else:
+            before = src.stat()
             title, artist, duration = read_audio_hints(src)
             name = src.stem
         match_local = None
@@ -2093,18 +2236,54 @@ def run_organize_batch(
                         done = Future()
                         done.set_result(match_local)
                         return done
-        return pool.submit(scrape, _Lookup(task, before, title, artist, duration, name, match_local))
+        if not isinstance(task, CueTrack) and not key:
+            key = hint_key(src, before.st_size, title, artist, duration, "", 0)
+        previous = catalog.find(key) if conflict_policy == "skip" else None
+        return pool.submit(scrape, _Lookup(task, before, title, artist, duration, name, match_local,
+                                           index, key, previous, group, album_required))
 
     def scrape(job: _Lookup, session: ScrapeSession) -> _ScrapeResult | _LocalMatch:
         task = job.task
         src = task.source if isinstance(task, CueTrack) else task
-        session.begin_lookup()
-        if job.partial and _recover_missing(job.partial, job.duration, max_diff_ms, sources, session):
-            return job.partial
+        digest = fingerprint(src, pool.stop) if job.previous is not None else ""
+        same = bool(digest and digest == job.previous["fingerprint"])
+        if same and not job.partial:
+            restored = catalog.restore(job.previous, job.duration)
+            if restored:
+                meta, cover = restored
+                return _ScrapeResult(job.before, job.duration, (meta, job.name, False, ""), cover, False,
+                                     reused=True)
+        if job.partial:
+            session.begin_lookup()
+            if _recover_missing(job.partial, job.duration, max_diff_ms, sources, session):
+                return job.partial
+        qq_row = None
+        group = job.group if job.group and (not job.group.members[0].mid or same) else None
+        if job.album_required and not group:
+            raise _IncompleteLookup("单独重试时缺少演奏者，请一并选择整张专辑或补充歌手标签")
+        if group:
+            # 每组只在第一首真正需要联网时启动，已全部归档的整组不产生外部请求。
+            with group.lock:
+                if group.future is None:
+                    group.future = pool.submit_group(lookup_group, group.members)
+        if not job.partial:
+            session.begin_lookup()
+        if group:
+            try:
+                qq_row = group.future.result().get(job.index)
+            except qq_batch.AmbiguousAlbum as exc:
+                raise _IncompleteLookup(str(exc)) from exc
+            except requests.RequestException:
+                if pool.stop.is_set():
+                    raise CancelledError
+            if not qq_row and (job.album_required or qq_batch.unknown_performer(group.members)):
+                raise _IncompleteLookup("专辑演奏者无法唯一确认，已保留原件，请核对曲序或补充演奏者")
+        if pool.stop.is_set():
+            raise CancelledError
         match = query_song_multi_source(
             job.name, session, tag_title=job.title, tag_artist=job.artist, local_duration_ms=job.duration,
             verify_duration=verify_duration, max_duration_diff_sec=max_duration_diff_sec,
-            sources=sources,
+            sources=sources, qq_client=qq_client, qq_row=qq_row,
         )
         meta = match[0]
         cover = None
@@ -2124,12 +2303,21 @@ def run_organize_batch(
                 raise _IncompleteLookup("部分音源未能响应，尚未取得歌词")
             if "cover" in source_fields and (write_tags or save_cover_file) and not meta.cover_url:
                 raise _IncompleteLookup("部分音源未能响应，尚未取得封面")
-        return _ScrapeResult(job.before, job.duration, match, cover, bool(session.limited_hosts))
+        # 某一并行来源限流并不使其他来源的精确匹配失效。复用前仍逐项检查必需字段和摘要。
+        degraded = bool(session.limited_hosts or session.failed_hosts)
+        remember = (meta and meta.source_duration_ms and job.hint and verify_duration
+                    and meta.source_id and meta.match_score >= (.98 if degraded else .78)
+                    and abs(meta.source_duration_ms - job.duration) <= (min(3000, max_diff_ms) if degraded else max_diff_ms))
+        if remember and not digest:
+            digest = fingerprint(src, pool.stop)
+        return _ScrapeResult(job.before, job.duration, match, cover, bool(session.limited_hosts),
+                             hint=job.hint if remember else "", digest=digest, grouped=qq_row is not None)
 
     ok_cnt = 0
     skip_cnt = 0
     local_skips = 0
     repaired = 0
+    catalog_hits = group_hits = 0
     miss_cnt = 0
     err_cnt = sheet_errors
     split_count = 0
@@ -2202,6 +2390,9 @@ def run_organize_batch(
                               skip=lambda result: isinstance(result, _LocalMatch))) as jobs,
         conn,
     ):
+        catalog = RecordingCatalog(conn, sources, verify_duration, max_diff_ms, write_tags or save_cover_file, scope)
+        if group_enabled:
+            plan_groups()
         last_commit = time.monotonic()
 
         def commit_batch() -> None:
@@ -2280,6 +2471,8 @@ def run_organize_batch(
                     continue
 
                 meta, used_query, is_net_err, reject_reason = result.match
+                catalog_hits += int(result.reused)
+                group_hits += int(result.grouped)
                 for notice in result.notices:
                     audio_notice(notice)
                 if result.rate_limited:
@@ -2480,6 +2673,8 @@ def run_organize_batch(
                 )
                 if copy_correction:
                     shutil.copy2(correction, dest_audio.with_suffix(".wvc"))
+                if result.hint:
+                    catalog.remember(result.hint, result.digest, meta, dest_audio, result.cover)
                 if auto_upgrade:
                     touched.add(artist_directory(meta))
                 if mode in ("artist", "both") or (
@@ -2576,6 +2771,10 @@ def run_organize_batch(
         stats += f"，每次平均 {1000 * pool.request_seconds / pool.requests_made:.0f} 毫秒"
     if pool.cache_hits or repaired:
         stats += f"，复用接口响应 {pool.cache_hits} 次，直接补齐 {repaired} 首"
+    if qq_client or catalog_hits:
+        stats += f"，QQ 批量识别 {group_hits} 首，本地资料库复用 {catalog_hits} 首"
+    if qq_client and qq_client.last_error:
+        emit("warn", qq_client.last_error)
     emit("info", stats + "。")
     if local_skips:
         emit("info", f"其中 {local_skips} 首已在本地核实，未发起联网请求。")
@@ -2605,6 +2804,8 @@ def run_organize_batch(
         "repaired": repaired,
         "http_requests": pool.requests_made,
         "cache_hits": pool.cache_hits,
+        "catalog_hits": catalog_hits,
+        "group_hits": group_hits,
         "missed": miss_cnt,
         "errors": err_cnt,
         "stopped": stopped,

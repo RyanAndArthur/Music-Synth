@@ -19,6 +19,7 @@ from typing import Any
 from archive_rules import artist_name
 from audio_tags import AUDIO_EXTS, FORMATS, read_embedded, write_embedded
 from cue_sheet import OUTPUT_MARKER
+from recording_catalog import SCHEMA as CATALOG_SCHEMA
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS songs (
@@ -136,7 +137,7 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
     _migrate_v100_if_needed(conn)
     # executescript 不自动开启事务。新建曲库只提交一次，已有完整索引时无需写锁。
     with conn:
-        conn.executescript("BEGIN DEFERRED;\n" + SCHEMA_SQL)
+        conn.executescript("BEGIN DEFERRED;\n" + SCHEMA_SQL + CATALOG_SCHEMA)
         # 不改变检索和标签使用的合唱名单。按第一歌手查找只需访问对应索引区间。
         if not any(row[1] == "archive_artist" for row in conn.execute("PRAGMA table_info(songs)")):
             conn.execute("ALTER TABLE songs ADD COLUMN archive_artist TEXT NOT NULL DEFAULT ''")

@@ -41,7 +41,7 @@ class SourceTests(unittest.TestCase):
         sources = normalize_sources()
         names = [s["name"] for s in sources if s["enabled"]]
         self.assertEqual(names, ["网易云音乐", "酷狗音乐", "iTunes", "LRCLIB"])
-        self.assertEqual([s["kind"] for s in sources if not s["enabled"]], ["dz", "mb"])
+        self.assertEqual([s["kind"] for s in sources if not s["enabled"]], ["dz", "mb", "qq"])
         self.assertEqual(preview_route(sources, "all"), names[:2])
         self.assertEqual(preview_route(sources, "genre"), names[:3])
         self.assertEqual(preview_route(sources, "empty"), names)

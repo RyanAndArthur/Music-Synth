@@ -84,7 +84,7 @@ def peak_mib():
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (2**20 if sys.platform == "darwin" else 1024)
 
 
-def inspect_library(root, expected, durations):
+def inspect_library(root, expected, durations, library="library"):
     from audio_tags import read_embedded
     from organize_music import (
         is_lrc_compatible_with_duration,
@@ -97,6 +97,8 @@ def inspect_library(root, expected, durations):
             raise RuntimeError("SQLite 完整性检查失败")
         db.row_factory = sqlite3.Row
         for row in db.execute("SELECT * FROM songs ORDER BY title"):
+            if not Path(row["audio_path"]).is_relative_to(root / library):
+                continue
             info = json.loads(Path(row["info_path"]).read_text(encoding="utf-8"))
             name = info["original_filename"]
             title, artist, seconds = expected[name]
@@ -140,12 +142,14 @@ def inspect_library(root, expected, durations):
     return songs
 
 
-def run_stage(project, root, expected, durations, workers=None, parallel_sources=None, include_deezer=False):
+def run_stage(project, root, expected, durations, workers=None, parallel_sources=None, include_deezer=False,
+              library="library"):
     sys.path.insert(0, str(project))
     from app_config import DEFAULT_CONFIG
     from organize_music import SongMetadata, run_organize_batch
 
     cfg = copy.deepcopy(DEFAULT_CONFIG)
+    cfg["paths"]["library"] = library
     options = cfg["organize"]
     if workers is not None:
         options["scrape_workers"] = workers
@@ -202,7 +206,7 @@ def run_stage(project, root, expected, durations, workers=None, parallel_sources
     peak = peak_mib()
     if calls[apple] > 20:
         raise RuntimeError("请求超过本轮 iTunes 测试预算，结果无效")
-    songs = inspect_library(root, expected, durations)
+    songs = inspect_library(root, expected, durations, library)
     fields = (
         "identity",
         "album",
@@ -223,6 +227,7 @@ def run_stage(project, root, expected, durations, workers=None, parallel_sources
         "parallel_sources": options.get("parallel_sources"),
         "include_deezer": include_deezer,
         "peak_http": peak_http,
+        "catalog_hits": result.get("catalog_hits", 0),
         "calls": sum(calls.values()),
         "hosts": calls,
         "http_status": status,
@@ -236,6 +241,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="允许调用默认元数据、歌词和封面接口")
     parser.add_argument("--cold-only", action="store_true", help="仅测试首次入库，省略复查和补缺")
+    parser.add_argument("--reimport", action="store_true", help="首次入库后保留原数据库，将同一批原件导入空目标")
     parser.add_argument("--workers", type=int, help="覆盖测试项目的联网并发数")
     parser.add_argument("--parallel-sources", action=argparse.BooleanOptionalAction, default=None,
                         help="覆盖测试项目的多源并行设置")
@@ -246,6 +252,8 @@ def main():
     args = parser.parse_args()
     if not args.live:
         parser.error("联网测试需显式指定 --live")
+    if args.cold_only and args.reimport:
+        parser.error("--cold-only 和 --reimport 不能同时指定")
     projects = {"A": args.project.resolve()}
     if args.compare:
         projects["B"] = args.compare.resolve()
@@ -262,6 +270,8 @@ def main():
                 expected = make_input(root / "originals")
                 durations = {}
                 stages = ("cold",) if args.cold_only else ("cold", "repeat", "refill")
+                if args.reimport:
+                    stages = ("cold", "reimport")
                 for stage in stages:
                     shutil.copytree(root / "originals", root / "input", dirs_exist_ok=True)
                     removed = 0
@@ -274,6 +284,7 @@ def main():
                         report = pool.submit(
                             run_stage, project, root, expected, durations,
                             args.workers, args.parallel_sources, args.include_deezer,
+                            "new-library" if stage == "reimport" else "library",
                         ).result()
                     for song in report["songs"].values():
                         durations[song["source"], song["source_id"]] = song["source_duration_ms"]

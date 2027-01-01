@@ -13,13 +13,14 @@ from typing import Callable
 
 import customtkinter as ctk
 
+import qq_credentials as qq
 import ui_theme as ui
 from app_config import DEFAULT_CONFIG, DEFAULT_SCRAPE_WORKERS, MAX_SCRAPE_WORKERS, recommended_workers, resolve_app_path
 from archive_rules import MODES, archive_mode, archive_path
 from audio_tags import AUDIO_EXTS
 from audio_tools import BITRATES, DEFAULT_BITRATE, MAX_AUDIO_WORKERS, audio_worker_count, tools_ready
 from organize_music import SongMetadata, format_unified_name
-from scrape_sources import normalize_sources
+from scrape_sources import PROVIDERS, normalize_sources
 from source_editor import SourceEditor
 
 GROUPS = {"archive": "整理与归档", "scrape": "刮削与匹配", "audio": "音频处理"}
@@ -130,8 +131,10 @@ class Preferences(ctk.CTkFrame):
         self._build_naming(self._section("archive", "naming", "归档与命名"))
         self._build_files(self._section("archive", "files", "文件与冲突"))
         panel = self._section("scrape", "sources", "刮削数据源")
-        self.sources = SourceEditor(panel, config["organize"].get("scrape_sources"), self.changed)
+        self.sources = SourceEditor(panel, config["organize"].get("scrape_sources"), self.changed,
+                                    on_qq=lambda: self.show("scrape", "qq"))
         self.sources.pack(fill="x")
+        self._build_qq(self._section("scrape", "qq", "QQ 音乐凭据"))
         self._build_matching(self._section("scrape", "matching", "匹配与校验"))
         audio = ctk.CTkFrame(self.scroll, fg_color="transparent")
         self._cards["audio"] = {"audio": audio}
@@ -530,6 +533,144 @@ class Preferences(ctk.CTkFrame):
                 anchor="w", padx=27
             )
 
+    def _build_qq(self, parent):
+        # 凭据草稿单独管理，不能混进 self.v、设置快照、预演或批次记录。
+        row = self._line(parent, "启用 QQ 音乐", "建议在「刮削数据源」中将 QQ 音乐移到 iTunes 前，已获取曲风时可减少补查。")
+        self.qq_switch = ctk.CTkSwitch(row, text="", width=42, command=self._toggle_qq)
+        self.qq_switch.pack(side="right")
+        self._rule(parent)
+        self.qq_app_id = tk.StringVar(self)
+        self.qq_app_key = tk.StringVar(self)
+        self.qq_client_ip = tk.StringVar(self)
+        self._qq_entries = []
+        for label, hint, var in (
+            ("AppID", "开发者平台分配的数字应用标识。", self.qq_app_id),
+            ("AppKey", "保存后隐藏。保持同一 AppID 时留空可继续使用原密钥。", self.qq_app_key),
+            ("客户端公网 IPv4", "启用时必填。使用本机实际出口地址，变更后请更新。", self.qq_client_ip),
+        ):
+            line = self._line(parent, label, hint, label_width=360)
+            entry = ctk.CTkEntry(line, textvariable=var, height=33, width=290,
+                                 show="●" if var is self.qq_app_key else "", exportselection=False)
+            entry.pack(side="right")
+            self._qq_entries.append(entry)
+            var.trace_add("write", self._qq_edited)
+        self._rule(parent)
+        bar = ctk.CTkFrame(parent, fg_color="transparent")
+        bar.pack(fill="x", pady=(4, 0))
+        self.qq_clear = ctk.CTkButton(bar, text="清除本机凭据", width=114, height=32,
+                                       command=self._clear_qq, **ui.DANGER)
+        self.qq_clear.pack(side="right")
+        self.qq_note = ctk.CTkLabel(bar, text="", anchor="w", font=_font(12), wraplength=500, justify="left")
+        self.qq_note.pack(side="left")
+
+    def _load_qq(self):
+        self._qq_error = ""
+        try:
+            stored = qq.load_credentials()
+        except (OSError, ValueError) as exc:
+            # 凭据库不可用时，仍可打开偏好并使用其他来源。
+            self._qq_error = str(exc)
+            stored = None
+        self._qq_clear_pending = False
+        self._qq_original = (stored.app_id, stored.client_ip) if stored else ("", "")
+        self.qq_app_id.set(self._qq_original[0])
+        self.qq_client_ip.set(self._qq_original[1])
+        self.qq_app_key.set("")
+        for entry in self._qq_entries:
+            entry.configure(state="disabled" if qq.using_environment() else "normal")
+
+    def _qq_edited(self, *_):
+        if not self.loading:
+            self._qq_clear_pending = False
+            self._flag(True)
+            self._summarize()
+
+    def _qq_summary(self):
+        enabled = any(s["kind"] == "qq" and s["enabled"] for s in self.sources.get_sources())
+        if bool(self.qq_switch.get()) != enabled:
+            self.qq_switch.select() if enabled else self.qq_switch.deselect()
+        saved = bool(self._qq_original[0])
+        editable = not qq.using_environment() and not self._qq_clear_pending
+        self.qq_clear.configure(state="normal" if saved and editable else "disabled")
+        changed = ((self.qq_app_id.get(), self.qq_client_ip.get()) != self._qq_original
+                   or bool(self.qq_app_key.get()))
+        state = "已保存密钥" if saved else "未配置"
+        note = "仅保存到当前用户的 Windows 凭据管理器。密钥不会写入配置文件。"
+        if self._qq_error:
+            state, note = "读取失败", self._qq_error
+        elif qq.using_environment():
+            state, note = "环境变量", "当前由环境变量提供凭据，请在环境中修改。"
+        elif self._qq_clear_pending:
+            state, note = "等待清除", "保存设置后移除本机凭据，撤销更改可取消。"
+        elif changed:
+            state = "等待保存"
+        self.qq_note.configure(text=note, text_color=ui.RED if self._qq_error else ui.MUTED)
+        return ("已启用" if enabled else "未启用") + " · " + state
+
+    def _toggle_qq(self):
+        try:
+            if self.sources.editing:
+                raise ValueError("请先完成或取消数据源编辑。")
+            sources = self.sources.get_sources()
+            item = next((s for s in sources if s["kind"] == "qq"), None)
+            if item is None:
+                item = copy.deepcopy(PROVIDERS["qq"])
+                sources.append(item)
+            item["enabled"] = bool(self.qq_switch.get())
+            self.sources.set_sources(sources)
+        except ValueError as exc:
+            self._summarize()
+            messagebox.showerror("无法更改 QQ 音乐设置", str(exc), parent=self)
+            return
+        self.changed()
+
+    def _clear_qq(self):
+        if self.qq_switch.get():
+            self.qq_switch.toggle()
+            if self.qq_switch.get():
+                return
+        self.qq_app_id.set("")
+        self.qq_app_key.set("")
+        self.qq_client_ip.set("")
+        self._qq_clear_pending = True
+        self._summarize()
+
+    def _save_with_qq(self, cfg):
+        enabled = any(s["kind"] == "qq" and s["enabled"] for s in cfg["organize"]["scrape_sources"])
+        app_id, ip = self.qq_app_id.get().strip(), self.qq_client_ip.get().strip()
+        key = self.qq_app_key.get()
+        changed = self._qq_clear_pending or bool(key) or (app_id, ip) != self._qq_original
+        if not changed and not enabled:
+            self._save(cfg)
+            return
+        old = qq.load_credentials()
+        new = old
+        if self._qq_clear_pending:
+            new = None
+        elif changed:
+            if old and not key and old.app_id == app_id:
+                key = old.app_key
+            if old:
+                new = qq.QQCredentials(app_id, key, old.device_id, ip)
+            else:
+                new = qq.QQCredentials(app_id, key, client_ip=ip)
+        if enabled and (not new or not new.client_ip):
+            self.go_to("scrape", "qq")
+            raise ValueError("启用 QQ 音乐前，请填写 AppID、AppKey 和客户端公网 IPv4。")
+        if old == new:
+            self._save(cfg)
+            return
+        qq.store_credentials(new)
+        try:
+            self._save(cfg)
+        except Exception:
+            # YAML 提交失败时恢复同一条凭据，包括之前尚未配置的情况。
+            try:
+                qq.store_credentials(old)
+            except (ValueError, OSError):
+                raise OSError("配置保存失败且凭据恢复失败，请检查 Windows 凭据管理器。") from None
+            raise
+
     def _build_matching(self, parent):
         suggestion = self._line(
             parent, f"本机建议 · {os.cpu_count() or 2} 个逻辑核心",
@@ -633,6 +774,7 @@ class Preferences(ctk.CTkFrame):
             for key, var in self.v.items():
                 var.set(values[key])
             self.sources.set_sources(cfg["organize"].get("scrape_sources"))
+            self._load_qq()
             self._sim_added = self._sim_promoted = False
             self._constraints()
         finally:
@@ -798,6 +940,7 @@ class Preferences(ctk.CTkFrame):
             + " · "
             + CONFLICTS[get("conflict_policy")][0],
             "sources": "已启用 " + str(sum(s["enabled"] for s in self.sources.get_sources())) + " 个来源",
+            "qq": self._qq_summary(),
             "matching": get("scrape_workers")[:3]
             + " 首并发 · "
             + ("多源并行 · " if get("parallel_sources") and get("scrape_workers").strip() != "1" else "")
@@ -945,7 +1088,7 @@ class Preferences(ctk.CTkFrame):
     def save(self):
         try:
             cfg = self.to_config()
-            self._save(cfg)
+            self._save_with_qq(cfg)
         except (ValueError, OSError) as exc:
             messagebox.showerror("设置未保存", str(exc), parent=self)
             return False
