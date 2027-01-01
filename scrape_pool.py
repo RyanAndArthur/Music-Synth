@@ -68,14 +68,15 @@ class ScrapeSession(requests.Session):
                     if wait <= 0:
                         wait = self.pool.quota_wait(host, now)
                 if wait <= 0:
-                    started = time.monotonic()
+                    # Windows 上短请求可能在同一个系统时钟刻度内完成，耗时用高分辨率计数器。
+                    started = time.perf_counter()
                     try:
                         response = super().get(url, **kwargs)
                     except requests.RequestException:
                         self.failed_hosts.add(host)
                         raise
                     finally:
-                        elapsed = time.monotonic() - started
+                        elapsed = time.perf_counter() - started
                         self.requests_made += 1
                         self.request_seconds += elapsed
                         with self.pool.lock:
@@ -96,10 +97,10 @@ class ScrapeSession(requests.Session):
                             if response.status_code == 503 and headers.get("Retry-After"):
                                 self._back_off(host, headers["Retry-After"])
                         return response
-            before = time.monotonic()
+            before = time.perf_counter()
             stopped = self.pool.pause(wait)
             with self.pool.lock:
-                self.pool._stats(host)["quota_wait_s"] += time.monotonic() - before
+                self.pool._stats(host)["quota_wait_s"] += time.perf_counter() - before
             if stopped:
                 raise requests.RequestException("已停止检索")
 
