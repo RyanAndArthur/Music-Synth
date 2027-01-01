@@ -170,6 +170,22 @@ def normalize_sources(value: object = None) -> list[ScrapeSource]:
     return result
 
 
+def five_source_preset(sources: list[ScrapeSource]) -> list[ScrapeSource]:
+    """显式选择预设才启用五源。自定义地址需要用户自行确认，不能随预设启用。"""
+    items = normalize_sources(sources)
+    order = {"qq": "always", "ne": "always", "kg": "always", "lr": "lyrics", "it": "genre"}
+    by_key = {s["key"]: s for s in items}
+    result = []
+    for key, when in order.items():
+        standard = PROVIDERS[key]
+        item = by_key.get(key, standard)
+        if item["url"] != standard["url"]:
+            raise ValueError(f"{item['name']} 使用自定义地址，请在刮削数据源中手动调整。")
+        result.append(dict(item, enabled=True, when=when, fields=list(standard["fields"])))
+    result.extend(s for s in items if s["key"] not in order)
+    return normalize_sources(result)
+
+
 def should_query(source: ScrapeSource, available: set[str]) -> bool:
     """存在候选曲目时 available 至少含 info。没有候选时尝试所有已启用来源。"""
     when = source["when"]

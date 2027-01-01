@@ -255,6 +255,15 @@ class DesktopTests(unittest.TestCase):
             prefs.qq_app_key.set("synthetic-test-value")
             self.assertFalse(prefs.save())
             prefs.qq_client_ip.set("1.2.3.4")
+            previous_sources = prefs.sources.get_sources()
+            prefs.qq_preset.invoke()
+            self.assertEqual([s["key"] for s in prefs.sources.get_sources()][:5], ["qq", "ne", "kg", "lr", "it"])
+            self.assertTrue(prefs.v["parallel_sources"].get())
+            self.assertTrue(prefs.save())
+            self.assertEqual(prefs.to_config()["organize"]["scrape_sources"][0]["kind"], "qq")
+            # 后续的手动交换顺序测试沿用预设之前的来源顺序。
+            prefs.sources.set_sources(previous_sources)
+            prefs.changed()
             self.assertTrue(prefs.save())
             first = vault[0]
             self.assertEqual(first.app_key, "synthetic-test-value")

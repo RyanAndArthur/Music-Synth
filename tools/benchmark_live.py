@@ -24,10 +24,11 @@ import time
 import wave
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import urlsplit
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import requests
 from PIL import Image
@@ -129,6 +130,7 @@ def inspect_library(root, expected, durations, library="library"):
                 "language": row["language"],
                 "source": row["source"],
                 "source_id": info["source_id"],
+                "source_ids": info.get("source_ids", {}),
                 "lyric_source": row["lyric_source"],
                 "cover_sha256": hashlib.sha256(tags.cover).hexdigest() if tags.cover else "",
                 "lrc_sha256": hashlib.sha256(lrc.encode()).hexdigest() if lrc else "",
@@ -142,8 +144,57 @@ def inspect_library(root, expected, durations, library="library"):
     return songs
 
 
+@contextmanager
+def mock_qq(options):
+    """只模拟 QQ 的目录响应。没有歌词和封面，必须由真正的后备来源补齐。"""
+    import qq_credentials
+    import qq_source as qq
+
+    sources = options["scrape_sources"]
+    first = next(s for s in sources if s["kind"] == "qq")
+    sources.remove(first)
+    first.update(enabled=True, when="always")
+    sources.insert(0, first)
+    next(s for s in sources if s["kind"] == "lr")["when"] = "lyrics"
+    creds = SimpleNamespace(app_id="12345", app_key="mock", device_id="offline", client_ip="192.0.2.1")
+    rows = {}
+    for i, (title, artist, seconds, _) in enumerate(TRACKS):
+        row = dict(song_mid=f"Mock{i:03d}", song_name=title, singer_name=artist, song_play_time=seconds)
+        # 保留部分缺风格的曲目，覆盖条件补查。仅有曲名、歌手、时长与模拟 ID。
+        if i % 2:
+            row["genre"] = "Pop"
+        rows[row["song_mid"]] = row
+
+    network = requests.Session.send
+
+    def send(client, request, **kwargs):
+        if urlsplit(request.url).hostname != urlsplit(qq.QQ_URL).hostname:
+            return network(client, request, **kwargs)
+        if request.url.partition("?")[0] != qq.QQ_URL or "X-QYOPI-Sign" not in request.headers:
+            raise AssertionError("QQ 签名或接口地址不正确")
+        params = parse_qs(urlsplit(request.url).query)
+        cmd = params["opi_cmd"][0]
+        if cmd == qq._SEARCH:
+            term = params["w"][0].casefold()
+            data = {"list": [r for r in rows.values() if r["song_name"].casefold() in term]}
+        elif cmd == qq._DETAIL:
+            data = {"songlist": [rows[mid] for mid in reversed(params["song_mid"][0].split(","))]}
+        elif cmd == qq._LYRIC:
+            data = {"song_lyric": ""}
+        else:
+            raise AssertionError("样本未预期的 QQ 接口")
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(dict(ret=0, **data)).encode()
+        return response
+
+    with (patch.object(qq_credentials, "load_credentials", return_value=creds),
+          patch.object(requests.Session, "send", send)):
+        yield
+
+
 def run_stage(project, root, expected, durations, workers=None, parallel_sources=None, include_deezer=False,
-              library="library"):
+              library="library", simulate_qq=False):
     sys.path.insert(0, str(project))
     from app_config import DEFAULT_CONFIG
     from organize_music import SongMetadata, run_organize_batch
@@ -164,6 +215,7 @@ def run_stage(project, root, expected, durations, workers=None, parallel_sources
         provider.update(enabled=True, when="always")
     original = requests.Session.get
     calls = Counter()
+    elapsed_by_host = Counter()
     status = Counter()
     active = peak_http = 0
     lock = threading.Lock()
@@ -187,6 +239,7 @@ def run_stage(project, root, expected, durations, workers=None, parallel_sources
             active += 1
             peak_http = max(peak_http, active)
         try:
+            started = time.perf_counter()
             response = original(session, url, **kwargs)
         except requests.RequestException:
             with lock:
@@ -194,12 +247,14 @@ def run_stage(project, root, expected, durations, workers=None, parallel_sources
             raise
         finally:
             with lock:
+                elapsed_by_host[host] += time.perf_counter() - started
                 active -= 1
         with lock:
             status[response.status_code] += 1
         return response
 
-    with patch.object(requests.Session, "get", measured), patch.object(SongMetadata, "__init__", observe):
+    with (patch.object(requests.Session, "get", measured), patch.object(SongMetadata, "__init__", observe),
+          mock_qq(options) if simulate_qq else nullcontext()):
         start, cpu = time.perf_counter(), time.process_time()
         result = run_organize_batch(cfg, root)
         elapsed, used = time.perf_counter() - start, time.process_time() - cpu
@@ -226,10 +281,13 @@ def run_stage(project, root, expected, durations, workers=None, parallel_sources
         "workers": options.get("scrape_workers"),
         "parallel_sources": options.get("parallel_sources"),
         "include_deezer": include_deezer,
+        "mock_qq": simulate_qq,
         "peak_http": peak_http,
         "catalog_hits": result.get("catalog_hits", 0),
         "calls": sum(calls.values()),
         "hosts": calls,
+        "host_seconds": {host: round(total, 4) for host, total in elapsed_by_host.items()},
+        "host_stats": result.get("host_stats", {}),
         "http_status": status,
         "batch": {k: result[k] for k in ("total", "ok", "local_skips", "skipped", "missed", "errors")},
         "coverage": {key: sum(bool(song[key]) for song in songs.values()) for key in fields},
@@ -246,6 +304,7 @@ def main():
     parser.add_argument("--parallel-sources", action=argparse.BooleanOptionalAction, default=None,
                         help="覆盖测试项目的多源并行设置")
     parser.add_argument("--include-deezer", action="store_true", help="额外对每首曲目查询 Deezer")
+    parser.add_argument("--mock-qq", action="store_true", help="QQ 目录和签名用本地模拟，其他来源仍真实联网")
     parser.add_argument("--project", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--compare", type=Path, help="可选的 B 版项目根目录")
     parser.add_argument("--rounds", type=int, choices=(1, 2, 3), default=1)
@@ -285,6 +344,7 @@ def main():
                             run_stage, project, root, expected, durations,
                             args.workers, args.parallel_sources, args.include_deezer,
                             "new-library" if stage == "reimport" else "library",
+                            args.mock_qq,
                         ).result()
                     for song in report["songs"].values():
                         durations[song["source"], song["source_id"]] = song["source_duration_ms"]
