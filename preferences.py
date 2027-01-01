@@ -20,7 +20,7 @@ from archive_rules import MODES, archive_mode, archive_path
 from audio_tags import AUDIO_EXTS
 from audio_tools import BITRATES, DEFAULT_BITRATE, MAX_AUDIO_WORKERS, audio_worker_count, tools_ready
 from organize_music import SongMetadata, format_unified_name
-from scrape_sources import PROVIDERS, normalize_sources
+from scrape_sources import PROVIDERS, five_source_preset, normalize_sources
 from source_editor import SourceEditor
 
 GROUPS = {"archive": "整理与归档", "scrape": "刮削与匹配", "audio": "音频处理"}
@@ -535,9 +535,13 @@ class Preferences(ctk.CTkFrame):
 
     def _build_qq(self, parent):
         # 凭据草稿单独管理，不能混进 self.v、设置快照、预演或批次记录。
-        row = self._line(parent, "启用 QQ 音乐", "建议在「刮削数据源」中将 QQ 音乐移到 iTunes 前，已获取曲风时可减少补查。")
+        row = self._line(parent, "启用 QQ 音乐", "只切换此来源时，保留当前数据源顺序。")
         self.qq_switch = ctk.CTkSwitch(row, text="", width=42, command=self._toggle_qq)
         self.qq_switch.pack(side="right")
+        row = self._line(parent, "首次整理", "QQ 批量识别，网易云和酷狗核验，LRCLIB 补词，iTunes 补风格。保存后生效。")
+        self.qq_preset = ctk.CTkButton(row, text="应用五源方案", width=124, height=30,
+                                       command=self._five_sources)
+        self.qq_preset.pack(side="right")
         self._rule(parent)
         self.qq_app_id = tk.StringVar(self)
         self.qq_app_key = tk.StringVar(self)
@@ -606,6 +610,17 @@ class Preferences(ctk.CTkFrame):
             state = "等待保存"
         self.qq_note.configure(text=note, text_color=ui.RED if self._qq_error else ui.MUTED)
         return ("已启用" if enabled else "未启用") + " · " + state
+
+    def _five_sources(self):
+        try:
+            if self.sources.editing:
+                raise ValueError("请先完成或取消数据源编辑。")
+            self.sources.set_sources(five_source_preset(self.sources.get_sources()))
+        except ValueError as exc:
+            messagebox.showerror("无法应用五源方案", str(exc), parent=self)
+            return
+        self.v["parallel_sources"].set(True)
+        self.changed()
 
     def _toggle_qq(self):
         try:

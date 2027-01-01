@@ -515,6 +515,56 @@ def fetch_netease_styles(song_id: str, session: requests.Session) -> list[str]:
     return tags
 
 
+def _netease_lyrics(sid: str, client: requests.Session, duration: int, verify: bool, limit: int) -> str:
+    try:
+        lyr = _get_json(client,
+            "https://music.163.com/api/song/lyric",
+            params={"id": sid, "lv": 1, "kv": 1, "tv": -1},
+            headers=NETEASE_HEADERS, timeout=10,
+        )
+        raw = clean_lrc_text((lyr.get("lrc") or {}).get("lyric") or "")
+        if raw and is_lrc_compatible_with_duration(raw, duration, verify, limit):
+            return raw
+    except (requests.RequestException, ValueError, TypeError, AttributeError):
+        pass
+    return ""
+
+
+def _netease_detail(session: requests.Session, sid: str) -> dict:
+    """批量只共享 ID 查询，不能按返回顺序或其他录音的专辑填充。"""
+    from request_batches import batch_lookup
+
+    url = "https://music.163.com/api/song/detail/"
+
+    def fetch(client, keys):
+        params = {"ids": "[" + ",".join(keys) + "]"}
+        if len(keys) == 1:
+            params["id"] = keys[0]
+        data = _get_json(client, url, params=params, headers=NETEASE_HEADERS, timeout=10)
+        songs = data.get("songs")
+        if not isinstance(songs, list) or str(data.get("code", 200)) != "200":
+            return {}
+        found = {}
+        requested = set(keys)
+        for song in songs:
+            if not isinstance(song, dict):
+                continue
+            key = str(song.get("id", ""))
+            if not key and len(keys) == len(songs) == 1:
+                # 兼容原单曲详情，不接受无 ID 的批量行。
+                key = keys[0]
+            if key in requested:
+                if key in found and found[key] != song:
+                    found[key] = None
+                elif key not in found:
+                    found[key] = song
+        return {k: v for k, v in found.items() if v}
+
+    if not sid.isascii() or not sid.isdecimal() or len(sid) > 20:
+        return {}
+    return batch_lookup(session, url, [sid], fetch, host="music.163.com").get(sid, {})
+
+
 def search_netease(
     query: str,
     part1: str,
@@ -579,39 +629,22 @@ def search_netease(
     release_year = ""
 
     def fetch_lyrics(client: requests.Session) -> str:
-        try:
-            lyr = _get_json(client,
-                "https://music.163.com/api/song/lyric",
-                params={"id": sid, "lv": 1, "kv": 1, "tv": -1},
-                headers=NETEASE_HEADERS,
-                timeout=10,
-            )
-            raw_lrc = clean_lrc_text((lyr.get("lrc") or {}).get("lyric") or "")
-            if raw_lrc and is_lrc_compatible_with_duration(raw_lrc, local_duration_ms, verify_duration, max_diff_ms):
-                return raw_lrc
-        except Exception:
-            pass
-        return ""
+        return _netease_lyrics(sid, client, local_duration_ms, verify_duration, max_diff_ms)
 
     # 先完成候选和时长校验，再用空闲连接同时请求详情、歌词和风格。
     fields = source["fields"]
     lyrics_job = styles_job = None
     if isinstance(session, ScrapeSession) and session.pool.workers > 1:
         if "lyrics" in fields:
-            lyrics_job = session.pool.submit_field(session, fetch_lyrics)
+            lyrics_job = session.pool.submit_field(session, fetch_lyrics, provider="ne")
         if "genre" in fields:
-            styles_job = session.pool.submit_field(session, lambda client: fetch_netease_styles(sid, client))
+            styles_job = session.pool.submit_field(
+                session, lambda client: fetch_netease_styles(sid, client), provider="ne",
+            )
 
     try:
-        detail = _get_json(session,
-            "https://music.163.com/api/song/detail/",
-            params={"id": sid, "ids": f"[{sid}]"},
-            headers=NETEASE_HEADERS,
-            timeout=10,
-        )
-        ds = detail.get("songs") or []
-        if ds:
-            alb = ds[0].get("album") or {}
+        alb = _netease_detail(session, sid).get("album")
+        if isinstance(alb, dict):
             cover_url = alb.get("picUrl") or ""
             if alb.get("name"):
                 album = alb["name"]
@@ -712,6 +745,18 @@ def fetch_kugou_lyrics(
         return ""
 
 
+def _kugou_album(session: requests.Session, album_id) -> tuple[str, str]:
+    try:
+        alb = _get_json(session,
+            "http://mobilecdn.kugou.com/api/v3/album/info",
+            params={"albumid": album_id}, headers=GENERIC_HEADERS, timeout=8,
+        ).get("data") or {}
+        pub = (alb.get("publishtime") or "")[:4]
+        return (alb.get("imgurl") or "").replace("{size}", "400"), pub if len(pub) == 4 and pub.isdigit() else ""
+    except (requests.RequestException, ValueError, AttributeError, TypeError):
+        return "", ""
+
+
 def search_kugou(
     query: str,
     part1: str,
@@ -722,6 +767,7 @@ def search_kugou(
     max_diff_ms: int = 10000,
     rejections: list[DurationRejection] | None = None,
     *, source: ScrapeSource | None = None,
+    album_jobs: list[tuple[SongMetadata, Future, bool]] | None = None,
 ) -> tuple[SongMetadata | None, bool]:
     source = source or PROVIDERS["kg"]
     try:
@@ -789,45 +835,39 @@ def search_kugou(
     lyrics_job = None
     album_id = item.get("album_id")
     if album_id and want_lyrics and isinstance(session, ScrapeSession) and session.pool.workers > 1:
-        lyrics_job = session.pool.submit_field(session, get_lyrics)
+        lyrics_job = session.pool.submit_field(session, get_lyrics, provider="kg")
+    album_job = None
     if album_id:
-        try:
-            alb = _get_json(session,
-                "http://mobilecdn.kugou.com/api/v3/album/info",
-                params={"albumid": album_id},
-                headers=GENERIC_HEADERS,
-                timeout=8,
-            ).get("data") or {}
-            if not cover_url and alb.get("imgurl"):
-                cover_url = alb["imgurl"].replace("{size}", "400")
-            pub = alb.get("publishtime") or ""
-            if len(pub) >= 4 and pub[:4].isdigit():
-                release_year = pub[:4]
-        except Exception:
-            pass
+        if album_jobs is not None and isinstance(session, ScrapeSession):
+            album_job = session.pool.submit_field(
+                session, lambda client: _kugou_album(client, album_id), provider="kg",
+            )
+        else:
+            art, release_year = _kugou_album(session, album_id)
+            cover_url = cover_url or art
 
     lrc = ""
     if want_lyrics:
         lrc = lyrics_job.result() if lyrics_job else get_lyrics(session)
 
-    return (
-        SongMetadata(
-            title=title,
-            artist=artist,
-            album=album,
-            release_year=release_year,
-            duration_ms=duration_ms,
-            cover_url=cover_url if "cover" in source["fields"] else "",
-            synced_lyrics=lrc,
-            plain_lyrics=strip_lrc_timestamps(lrc) if lrc else "",
-            language=language if "language" in source["fields"] else "",
-            source="Kugou",
-            lyric_source="Kugou" if lrc else "",
-            source_id=song_hash,
-            match_score=round(sc, 3),
-        ),
-        True,
+    meta = SongMetadata(
+        title=title,
+        artist=artist,
+        album=album,
+        release_year=release_year,
+        duration_ms=duration_ms,
+        cover_url=cover_url if "cover" in source["fields"] else "",
+        synced_lyrics=lrc,
+        plain_lyrics=strip_lrc_timestamps(lrc) if lrc else "",
+        language=language if "language" in source["fields"] else "",
+        source="Kugou",
+        lyric_source="Kugou" if lrc else "",
+        source_id=song_hash,
+        match_score=round(sc, 3),
     )
+    if album_job is not None:
+        album_jobs.append((meta, album_job, "cover" in source["fields"]))
+    return meta, True
 
 
 # ==============================================================================
@@ -982,7 +1022,47 @@ def search_lrclib(
 def _same_lyrics_target(left: SongMetadata, right: SongMetadata) -> bool:
     artist = normalize_text(left.artist)
     title = normalize_text(left.title)
-    return bool(artist and title and artist == normalize_text(right.artist) and title == normalize_text(right.title))
+    # 两个版本都可能落在本地时长的容差内，仍需相互核对录音时长。
+    return bool(artist and title and artist == normalize_text(right.artist) and title == normalize_text(right.title)
+                and (not left.duration_ms or not right.duration_ms or abs(left.duration_ms - right.duration_ms) <= 3000))
+
+
+def _fill_lyrics(
+    candidates: list[SongMetadata], pending: dict[int, str], session: requests.Session,
+    local_ms: int, verify: bool, limit: int, qq_client: qq_source.QQClient | None,
+) -> bool:
+    """按合并优先级逐个尝试同一录音，已取得有效同步词时不再请求其余候选。"""
+    if not candidates:
+        return False
+    ordered = sorted(candidates, key=lambda m: m.match_score, reverse=True)
+    top = ordered[0]
+    for meta in ordered:
+        if meta is not top and (meta.match_score < .72 or not _same_lyrics_target(meta, top)):
+            continue
+        if isinstance(session, ScrapeSession) and session.pool.stop.is_set():
+            raise CancelledError
+        kind = pending.pop(id(meta), None)
+        if kind and not (meta.synced_lyrics or meta.plain_lyrics):
+            if kind == "qq" and qq_client:
+                qq_source.attach_lyric(meta, qq_client, session, local_ms, verify, limit)
+            elif kind in ("ne", "kg"):
+                if kind == "ne":
+                    lrc = _netease_lyrics(meta.source_id, session, local_ms, verify, limit)
+                else:
+                    lrc = fetch_kugou_lyrics(
+                        f"{meta.title} {meta.artist}".strip(), meta.source_id, session,
+                        target_duration_ms=local_ms or meta.duration_ms,
+                        verify_duration=verify, max_diff_ms=limit,
+                    )
+                if lrc:
+                    meta.plain_lyrics = strip_lrc_timestamps(lrc)
+                    if meta.plain_lyrics:
+                        meta.lyric_source = meta.source
+                        if LRC_TIMESTAMP_RE.search(lrc):
+                            meta.synced_lyrics = lrc
+        if meta.synced_lyrics and is_lrc_compatible_with_duration(meta.synced_lyrics, local_ms, verify, limit):
+            return True
+    return False
 
 
 def query_song_multi_source(
@@ -1048,10 +1128,25 @@ def query_song_multi_source(
     adapters = {"ne": search_netease, "kg": search_kugou, "it": search_itunes_genre_and_meta, "lr": search_lrclib,
                 "dz": search_deezer, "mb": search_musicbrainz, "qq": qq_source.search_qq}
     want_lyrics = any(s["enabled"] and "lyrics" in s["fields"] for s in sources)
+    # 单来源仍并行取详情和歌词。存在多个可取词来源时，先让身份和风格互相印证。
+    lyric_sources = [s for s in sources if s["enabled"] and s["when"] == "always"
+                     and "lyrics" in s["fields"] and s["kind"] in ("qq", "kg", "ne")]
+    deferred = {}
+    if len(lyric_sources) > 1:
+        for src in lyric_sources:
+            # 已整组确认且排在首选的 QQ 候选为满分，可立即与其他平台的检索并行取词。
+            if verified and src is lyric_sources[0] and src["kind"] == "qq":
+                continue
+            deferred[src["key"]] = dict(src, fields=[field for field in src["fields"] if field != "lyrics"])
 
+    parallel = isinstance(session, ScrapeSession) and session.pool.parallel_sources
+    # 查询是否缺封面依赖专辑详情。有这类条件时必须先等详情再决定后续来源。
+    overlap_albums = parallel and not any(s["enabled"] and s["when"] == "cover" for s in sources)
     for q, sp1, sp2 in search_plans:
         cands: list[SongMetadata] = []
         available: set[str] = set()
+        pending: dict[int, str] = {}
+        album_jobs: list[tuple[SongMetadata, Future, bool]] = []
 
         def lookup(src: ScrapeSource, client: requests.Session):
             rejected: list[DurationRejection] = []
@@ -1063,6 +1158,8 @@ def query_song_multi_source(
                 if not sp2 and (part2 or (tag_title and tag_artist)):
                     return None, True, rejected
             params = {}
+            if overlap_albums and src["kind"] == "kg" and src["key"] in deferred:
+                params["album_jobs"] = album_jobs
             if src["kind"] == "qq":
                 if qq_client is None:
                     return None, False, rejected
@@ -1070,7 +1167,7 @@ def query_song_multi_source(
             candidate, reachable = adapters[src["kind"]](
                 q, sp1, sp2, client, local_duration_ms=local_duration_ms,
                 verify_duration=verify_duration, max_diff_ms=max_diff_ms,
-                rejections=rejected, source=src, **params,
+                rejections=rejected, source=deferred.get(src["key"], src), **params,
             )
             if verified and candidate and not _same_lyrics_target(verified, candidate):
                 return None, reachable, rejected
@@ -1081,16 +1178,23 @@ def query_song_multi_source(
 
         # 无条件来源可以同时发起。条件判断、拒绝原因和同分排序仍严格按偏好顺序。
         independent = {}
-        if isinstance(session, ScrapeSession) and session.pool.parallel_sources:
+        if parallel:
             enabled = [s for s in sources if s["enabled"]]
             for src in enabled[1:]:
                 if src["when"] == "always":
                     independent[src["key"]] = session.pool.submit_field(
-                        session, lambda client, src=src: lookup(src, client), source=True,
+                        session, lambda client, src=src: lookup(src, client), source=True, provider=src["kind"],
                     )
         early = {}
         for i, source in enumerate(sources):
+            if source["enabled"] and source["when"] == "lyrics" and pending:
+                if _fill_lyrics(cands, pending, session, local_duration_ms, verify_duration, max_diff_ms, qq_client):
+                    available.add("lyrics")
+                else:
+                    available.discard("lyrics")
             if not should_query(source, available):
+                if source["key"] in early:
+                    early.pop(source["key"]).result()
                 continue
             kind = source["kind"]
             job = independent.get(source["key"])
@@ -1098,19 +1202,36 @@ def query_song_multi_source(
                 # 例如网易云没有风格而酷狗不提供风格，等待酷狗时就能确定必须查询 iTunes。
                 # 只提前紧邻且条件已确定的来源，取结果和合并顺序均保持不变。
                 following = next((s for s in sources[i + 1:] if s["enabled"]), None)
-                if (following and following["when"] in {"genre", "cover", "lyrics"}
+                if (following and following["when"] in {"genre", "cover"}
                         and following["when"] not in source["fields"] and should_query(following, available)
                         and not job.done()):
-                    early[following["key"]] = lookup(following, session)
+                    early[following["key"]] = session.pool.submit_field(
+                        session, lambda client, src=following: lookup(src, client),
+                        source=True, provider=following["kind"],
+                    )
                 candidate, reachable, rejected = job.result()
-            elif source["key"] in early:
-                candidate, reachable, rejected = early.pop(source["key"])
+            elif source["key"] in early or (parallel and pending and source["when"] == "genre"):
+                future = early.pop(source["key"], None) or session.pool.submit_field(
+                    session, lambda client, src=source: lookup(src, client),
+                    source=True, provider=kind,
+                )
+                if pending and cands and max(m.match_score for m in cands) == 1:
+                    if _fill_lyrics(cands, pending, session, local_duration_ms, verify_duration, max_diff_ms, qq_client):
+                        available.add("lyrics")
+                candidate, reachable, rejected = future.result()
             else:
                 candidate, reachable, rejected = lookup(source, session)
             rejections.extend(rejected)
             failed_lookup |= not reachable
             if candidate is None:
                 continue
+            # 仅有纯文本时仍可从同一录音升级为同步歌词，不能提前结束补查。
+            if kind in ("ne", "kg") and candidate.synced_lyrics and candidate.lyric_source:
+                candidate.plain_lyrics = candidate.plain_lyrics or strip_lrc_timestamps(candidate.synced_lyrics)
+                if not candidate.plain_lyrics or not LRC_TIMESTAMP_RE.search(candidate.synced_lyrics):
+                    candidate.synced_lyrics = ""
+                    if not candidate.plain_lyrics:
+                        candidate.lyric_source = ""
             if candidate.source_id:
                 candidate.source_ids[source["key"]] = str(candidate.source_id)
             if kind == "qq" and source["when"] == "genre" and (cands or best_meta):
@@ -1149,6 +1270,8 @@ def query_song_multi_source(
                     available.add("lyrics")
                 continue
             cands.append(candidate)
+            if source["key"] in deferred:
+                pending[id(candidate)] = kind
             if qq_client:
                 # 新来源有风格但与最佳候选身份不同，仍应让后续来源为最佳候选补查。
                 leader = max(cands, key=lambda c: c.match_score)
@@ -1165,6 +1288,13 @@ def query_song_multi_source(
                 available.add("cover")
             if candidate.styles:
                 available.add("genre")
+
+        if pending:
+            _fill_lyrics(cands, pending, session, local_duration_ms, verify_duration, max_diff_ms, qq_client)
+        for meta, album_job, want_art in album_jobs:
+            art, meta.release_year = album_job.result()
+            if want_art and not meta.cover_url:
+                meta.cover_url = art
 
         if cands:
             # 优先匹配歌曲，同分沿用来源顺序。歌词作为补充字段，不让其他歌手凭歌词加分胜出。
@@ -2771,6 +2901,10 @@ def run_organize_batch(
         stats += f"，每次平均 {1000 * pool.request_seconds / pool.requests_made:.0f} 毫秒"
     if pool.cache_hits or repaired:
         stats += f"，复用接口响应 {pool.cache_hits} 次，直接补齐 {repaired} 首"
+    for host, counters in pool.host_stats.items():
+        if counters["throttles"] or counters["quota_wait_s"] >= 1:
+            emit("info", f"{host} 共请求 {counters['requests']} 次，触发限流 {counters['throttles']} 次，"
+                         f"各线程累计配额与重试等待 {counters['quota_wait_s']:.1f} 秒（可重叠）")
     if qq_client or catalog_hits:
         stats += f"，QQ 批量识别 {group_hits} 首，本地资料库复用 {catalog_hits} 首"
     if qq_client and qq_client.last_error:
@@ -2803,6 +2937,7 @@ def run_organize_batch(
         "local_skips": local_skips,
         "repaired": repaired,
         "http_requests": pool.requests_made,
+        "host_stats": pool.host_stats,
         "cache_hits": pool.cache_hits,
         "catalog_hits": catalog_hits,
         "group_hits": group_hits,

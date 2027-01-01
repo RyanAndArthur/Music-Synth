@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+from request_batches import batch_lookup
 from scrape_pool import ScrapeSession
 from scrape_sources import PROVIDERS, QQ_URL
 
@@ -28,6 +29,7 @@ _MID = re.compile(r"[A-Za-z0-9]{1,64}")
 _ERRORS = {
     -2: "无法唯一确定录音版本或演奏者，请核对歌手和专辑",
     -3: "未返回可校验的歌曲时长，请检查应用的资料权限",
+    -4: "歌曲详情列表无效",
     10200: "未开通该接口", 10201: "客户端 IP 受限", 10203: "签名校验失败，请检查凭据和系统时间",
     10204: "请求受限，请稍后重试", 10701: "此接口要求登录授权", 11106: "需要设备或用户登录",
 }
@@ -76,7 +78,7 @@ def _parse(data: dict, cmd: str) -> dict:
     key = {_SEARCH: "list", _SINGERS: "singer_list"}.get(cmd, "songlist")
     rows = data.get(key)
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-        raise QQError()
+        raise QQError(-4 if cmd == _DETAIL else -1)
     allowed = _public_fields(data)
     for field in ("song_sum", "total_num", "totla_num", "has_more"):
         if field in data:
@@ -113,7 +115,7 @@ class QQClient:
         plain = query + "&cookie=" + cookie
         return hmac.digest(self._key, plain.encode("utf-8"), "sha256").hex()
 
-    def _call(self, session: requests.Session, cmd: str, **params) -> dict:
+    def _call(self, session: requests.Session, cmd: str, *, _merged=False, **params) -> dict:
         def load():
             try:
                 response = session.get(
@@ -127,7 +129,13 @@ class QQClient:
                 raise
             except (requests.RequestException, ValueError):
                 raise QQError() from None
-            return _parse(data, cmd), len(getattr(response, "content", b""))
+            try:
+                return _parse(data, cmd), len(getattr(response, "content", b""))
+            except QQError as exc:
+                # HTTP 429 已由 ScrapeSession 退避。业务限流只在发出请求的线程记一次。
+                if exc.code == 10204 and isinstance(session, ScrapeSession):
+                    session._back_off(_HOST, "5")
+                raise
 
         try:
             blocked = self._blocked.get("*") or self._blocked.get(cmd)
@@ -138,14 +146,18 @@ class QQClient:
                 return session.pool.shared_json((self, cmd, tuple(params.items())), load)
             return load()[0]
         except QQError as exc:
+            # 某个 ID 可能使整批参数或详情列表无效，交由窗口按原任务分别重查。
+            # 权限、网络和频率限制等全局故障不放大为逐首重试。
+            if _merged and cmd == _DETAIL and exc.code in (-4, 10101, 100001):
+                return {"results": []}
             if exc.code in (10201, 10203):
                 self._blocked["*"] = exc.code
             elif exc.code in (10200, 10701) or 11100 <= exc.code <= 11109:
                 self._blocked[cmd] = exc.code
             if isinstance(session, ScrapeSession):
                 session.failed_hosts.add(_HOST)
-                if exc.code == 10204 and _HOST not in session.limited_hosts:
-                    session._back_off(_HOST, "5")
+                if exc.code == 10204:
+                    session.limited_hosts.add(_HOST)
             self.last_error = str(exc)
             raise
 
@@ -159,23 +171,29 @@ class QQClient:
             raise QQError()
         return rows
 
-    def details(self, session: requests.Session, mids: list[str]) -> list[dict]:
+    def details(self, session: requests.Session, mids: list[str], *, coalesce: bool = False) -> list[dict]:
         if any(not isinstance(mid, str) or not _MID.fullmatch(mid) for mid in mids):
             raise QQError()
-        unique = list(dict.fromkeys(mids))
-        result = []
-        for offset in range(0, len(unique), 50):
-            batch = unique[offset:offset + 50]
-            rows = self._call(session, _DETAIL, song_mid=",".join(batch))["results"]
+        requested = set(mids)
+
+        def fetch(client: requests.Session, batch: list[str]) -> dict[str, dict | None]:
+            rows = self._call(client, _DETAIL, _merged=len(batch) > len(requested), song_mid=",".join(batch))["results"]
             found = {}
             for row in rows:
                 mid = row.get("song_mid")
                 if mid in batch:
-                    if mid in found and found[mid] != row:
-                        raise QQError()
-                    found[mid] = row
-            result.extend(found.values())
-        return result
+                    # 同一 MID 的响应矛盾时只拒绝相关候选。其他任务可继续使用各自的详情。
+                    found[mid] = row if found.get(mid, row) == row else None
+            return found
+
+        # 已按歌手、专辑或本地 MID 成组的请求直接发送，只有散曲补查才短暂等候同批任务。
+        # 大批量开启更多并发时，合并相邻几轮分散到达的搜索结果，减少 QQ 详情接口调用。
+        window = 0.040 if isinstance(session, ScrapeSession) and session.pool.song_workers >= 16 else 0.012
+        found = batch_lookup(session, (self, _DETAIL), mids, fetch, host=_HOST,
+                             limit=50, window=window if coalesce else 0)
+        if any(row is None for row in found.values()):
+            raise QQError()
+        return list(found.values())
 
     def lyric(self, session: requests.Session, mid: str) -> str:
         if not _MID.fullmatch(mid):
@@ -334,7 +352,7 @@ def _find(client, session, query, part1, part2, fields, local_ms, verify, limit,
 
     # 先核对标题和歌手，仅补查无法验证时长的候选。按 MID 回填，不假定响应顺序。
     incomplete = [mid for mid, (_, meta) in candidates.items() if not meta.duration_ms]
-    details = {r.get("song_mid"): r for r in client.details(session, incomplete)} if incomplete else {}
+    details = {r["song_mid"]: r for r in client.details(session, incomplete, coalesce=True)} if incomplete else {}
     matched = []
     for mid, (raw, meta) in candidates.items():
         if mid in details:
@@ -360,7 +378,7 @@ def _find(client, session, query, part1, part2, fields, local_ms, verify, limit,
     needed = (not meta.album or not meta.release_year or ("cover" in fields and not meta.cover_url)
               or ("genre" in fields and not meta.styles) or ("language" in fields and not meta.language))
     if needed and meta.source_id not in incomplete:
-        rows = client.details(session, [meta.source_id])
+        rows = client.details(session, [meta.source_id], coalesce=True)
         if rows:
             return _merge(raw, meta, rows[0])
     return meta
@@ -393,14 +411,7 @@ def search_qq(
     row: dict | None = None,
 ) -> tuple[SongMetadata | None, bool]:
     """批量结果已核实身份，跳过重复搜索。散曲严格按原歌名和歌手检索。"""
-    from organize_music import (
-        LRC_TIMESTAMP_RE,
-        DurationRejection,
-        check_duration_match,
-        clean_lrc_text,
-        is_lrc_compatible_with_duration,
-        strip_lrc_timestamps,
-    )
+    from organize_music import DurationRejection, check_duration_match
 
     fields = (source or PROVIDERS["qq"])["fields"]
     try:
@@ -434,15 +445,31 @@ def search_qq(
     if "language" not in fields:
         meta.language = ""
     if "lyrics" in fields:
-        try:
-            lyric = clean_lrc_text(client.lyric(session, meta.source_id))
-        except requests.RequestException:
-            return meta, False
-        if lyric and is_lrc_compatible_with_duration(lyric, local_duration_ms or meta.duration_ms,
-                                                    verify_duration, max_diff_ms):
-            meta.plain_lyrics = strip_lrc_timestamps(lyric)
-            if meta.plain_lyrics:
-                meta.lyric_source = "QQMusic"
-                if LRC_TIMESTAMP_RE.search(lyric):
-                    meta.synced_lyrics = lyric
+        return meta, attach_lyric(meta, client, session, local_duration_ms, verify_duration, max_diff_ms)
     return meta, True
+
+
+def attach_lyric(
+    meta: SongMetadata, client: QQClient, session: requests.Session, local_duration_ms: int,
+    verify_duration: bool, max_diff_ms: int,
+) -> bool:
+    """单独请求已核实的录音歌词，保留直接查询与按需补查相同的时间轴校验。"""
+    from organize_music import (
+        LRC_TIMESTAMP_RE,
+        clean_lrc_text,
+        is_lrc_compatible_with_duration,
+        strip_lrc_timestamps,
+    )
+
+    try:
+        lyric = clean_lrc_text(client.lyric(session, meta.source_id))
+    except requests.RequestException:
+        return False
+    if lyric and is_lrc_compatible_with_duration(
+            lyric, local_duration_ms or meta.duration_ms, verify_duration, max_diff_ms):
+        meta.plain_lyrics = strip_lrc_timestamps(lyric)
+        if meta.plain_lyrics:
+            meta.lyric_source = meta.source or "QQMusic"
+            if LRC_TIMESTAMP_RE.search(lyric):
+                meta.synced_lyrics = lyric
+    return True

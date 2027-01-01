@@ -7,14 +7,31 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from email.utils import parsedate_to_datetime
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
 import requests
 
+from scrape_sources import PROVIDERS
+
 T = TypeVar("T")
 R = TypeVar("R")
 Cover = tuple[bytes, str]
+
+
+def _retry_seconds(value: str) -> float:
+    """Retry-After 既可以是秒数，也可以是 HTTP 日期。"""
+    try:
+        return max(1, float(int(value)))
+    except OverflowError:
+        # 异常长的秒数不应让当前线程在计算截止时间时溢出。
+        return float("inf")
+    except (TypeError, ValueError):
+        try:
+            return max(1, parsedate_to_datetime(value).timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError, OSError):
+            return 3
 
 
 class ScrapeSession(requests.Session):
@@ -30,7 +47,7 @@ class ScrapeSession(requests.Session):
 
     def begin_lookup(self) -> None:
         """本地查重不必排队，也不改变前一次联网检索留下的等待时间。"""
-        if self.pool.stop.wait(max(0, self.ready_at - time.monotonic())):
+        if self.pool.pause(max(0, self.ready_at - time.monotonic())):
             raise CancelledError
         self.started = True
 
@@ -41,7 +58,7 @@ class ScrapeSession(requests.Session):
         retry = True
         while True:
             with gate, self.pool.request_slots:
-                if self.pool.stop.is_set():
+                if self.pool.stopped():
                     raise requests.RequestException("已停止检索")
                 with self.pool.lock:
                     now = time.monotonic()
@@ -58,8 +75,13 @@ class ScrapeSession(requests.Session):
                         self.failed_hosts.add(host)
                         raise
                     finally:
+                        elapsed = time.monotonic() - started
                         self.requests_made += 1
-                        self.request_seconds += time.monotonic() - started
+                        self.request_seconds += elapsed
+                        with self.pool.lock:
+                            stats = self.pool._stats(host)
+                            stats["requests"] += 1
+                            stats["network_s"] += elapsed
                     headers = getattr(response, "headers", {})
                     if host == "coverartarchive.org" and response.status_code == 404:
                         return response
@@ -74,11 +96,17 @@ class ScrapeSession(requests.Session):
                             if response.status_code == 503 and headers.get("Retry-After"):
                                 self._back_off(host, headers["Retry-After"])
                         return response
-            self.pool.stop.wait(wait)
+            before = time.monotonic()
+            stopped = self.pool.pause(wait)
+            with self.pool.lock:
+                self.pool._stats(host)["quota_wait_s"] += time.monotonic() - before
+            if stopped:
+                raise requests.RequestException("已停止检索")
 
     def get_json(self, url: str, **kwargs) -> Any:
         """只共享相同参数的原始响应。每个调用方仍独立评分、选版本并校验时长。"""
-        host = urlsplit(url).hostname
+        parts = urlsplit(url)
+        host = parts.hostname
         key = (url, tuple(sorted(kwargs.get("params", {}).items())))
 
         def load():
@@ -112,19 +140,18 @@ class ScrapeSession(requests.Session):
             return data, len(getattr(response, "content", b""))
 
         try:
-            return self.pool.shared_json(key, load)
+            album = host == "mobilecdn.kugou.com" and parts.path == "/api/v3/album/info"
+            return self.pool.shared_json(key, load, album=album)
         except requests.RequestException:
             # 一起等待同一检索的其他歌曲也不能被当作明确未匹配。
             self.failed_hosts.add(host)
             raise
 
     def _back_off(self, host: str | None, retry_after: str) -> None:
-        try:
-            delay = max(1, int(retry_after))
-        except (ValueError, TypeError):
-            delay = 3
+        delay = _retry_seconds(retry_after)
         with self.pool.lock:
             self.limited_hosts.add(host)
+            self.pool._stats(host)["throttles"] += 1
             self.pool.cooldown[host] = max(self.pool.cooldown.get(host, 0), time.monotonic() + delay)
 
 
@@ -138,27 +165,49 @@ class ScrapePool:
         self.delay = delay
         self.stop = stop if stop is not None else threading.Event()
         self._owns_stop = stop is None
+        # 调用方传入的停止事件可能属于下一阶段，关闭线程池不能修改该事件。
+        self._closing = threading.Event()
         self.lock = threading.Lock()
         self.request_slots = threading.BoundedSemaphore(workers)
         self.cooldown: dict[str | None, float] = {}
         self._hosts: dict[str | None, threading.BoundedSemaphore] = {}
+        self.host_stats: dict[str, dict[str, int | float]] = {}
         self._itunes: deque[float] = deque()
         self._next_request: dict[str, float] = {}
         self._pending: dict[tuple, Future] = {}
         self._json: OrderedDict[tuple, tuple[float, Any]] = OrderedDict()
+        # 分散在不同目录的同专辑曲目共享资料，避免被大量单曲搜索和歌词挤出。
+        self._albums: OrderedDict[tuple, tuple[float, Any]] = OrderedDict()
         self.cache_hits = 0
         self._executor = ThreadPoolExecutor(max_workers=self.song_workers, thread_name_prefix="scrape")
         # 单曲任务可以等待自己的整组查询，不能共用同一个执行队列。
         self._groups = ThreadPoolExecutor(max_workers=min(workers, 4), thread_name_prefix="catalog")
-        # 来源任务可以等待独立字段，不能和字段共用一个线程池。
-        self._sources = ThreadPoolExecutor(max_workers=min(workers, 32), thread_name_prefix="source")
-        self._aux = ThreadPoolExecutor(max_workers=max(1, min(workers - 1, 32)), thread_name_prefix="metadata")
+        # 按内置接口类型和任务层级懒建队列，用户自定义同类来源也共用队列。
+        self._queues: dict[tuple[bool, str], tuple[ThreadPoolExecutor, threading.BoundedSemaphore]] = {}
         self._local = threading.local()
         self._sessions: list[ScrapeSession] = []
         self._aux_sessions: list[ScrapeSession] = []
         self._covers: dict[str, Future[Cover | None]] = {}
         self.requests_made = 0
         self.request_seconds = 0.0
+
+    def stopped(self) -> bool:
+        return self._closing.is_set() or self.stop.is_set()
+
+    def pause(self, delay: float) -> bool:
+        """等待退避或间隔时同时响应用户停止和线程池关闭，包括长时间的站点冷却。"""
+        until = time.monotonic() + delay
+        while delay > 0 and not self.stopped():
+            if self.stop.wait(min(delay, .25)):
+                return True
+            delay = until - time.monotonic()
+        return self.stopped()
+
+    def _stats(self, host: str | None) -> dict[str, int | float]:
+        # 在 self.lock 内调用。各线程分别累加用时，不能和批次墙钟耗时直接相加。
+        return self.host_stats.setdefault(host or "", {
+            "requests": 0, "network_s": 0.0, "quota_wait_s": 0.0, "throttles": 0,
+        })
 
     def host_gate(self, host: str | None) -> threading.BoundedSemaphore:
         with self.lock:
@@ -184,11 +233,12 @@ class ScrapePool:
         self._itunes.append(now)
         return 0
 
-    def shared_json(self, key: tuple, load: Callable[[], tuple[Any, int]]) -> Any:
+    def shared_json(self, key: tuple, load: Callable[[], tuple[Any, int]], *, album: bool = False) -> Any:
+        cache, capacity, max_size = (self._albums, 512, 16 * 1024) if album else (self._json, 256, 64 * 1024)
         with self.lock:
-            cached = self._json.get(key)
+            cached = cache.get(key)
             if cached and cached[0] > time.monotonic():
-                self._json.move_to_end(key)
+                cache.move_to_end(key)
                 self.cache_hits += 1
                 return cached[1]
             job = self._pending.get(key)
@@ -215,12 +265,12 @@ class ScrapePool:
                         positive |= bool(body.get(rows) or body.get("publishtime") or body.get("imgurl"))
             else:
                 positive = bool(data)
-            if positive and size <= 64 * 1024:
+            if positive and size <= max_size:
                 with self.lock:
-                    self._json[key] = (time.monotonic() + 300, data)
-                    self._json.move_to_end(key)
-                    if len(self._json) > 256:
-                        self._json.popitem(last=False)
+                    cache[key] = (time.monotonic() + 300, data)
+                    cache.move_to_end(key)
+                    if len(cache) > capacity:
+                        cache.popitem(last=False)
             job.set_result(data)
             return data
         except BaseException as exc:
@@ -242,20 +292,57 @@ class ScrapePool:
                 self._local.session = session
         return session
 
+    def _queue(self, source: bool, provider: str) -> tuple[ThreadPoolExecutor, threading.BoundedSemaphore]:
+        with self.lock:
+            key = (source, provider)
+            if self.stopped():
+                raise CancelledError
+            if key not in self._queues:
+                # 单曲可等来源，来源可等字段。两个层级要分开，即使同一个站点也不能互等。
+                # QQ 和网易云可以合并一批 ID 查询详情，留出足够参与合并的来源任务。
+                width = min(self.workers, 32 if source and provider in {"qq", "ne"} else 8)
+                prefix = ("source-" if source else "metadata-") + (provider or "other")
+                executor = ThreadPoolExecutor(max_workers=width, thread_name_prefix=prefix)
+                # 覆盖每个在途曲目向同一站点同时补词和补风格，避免自定义来源无限堆积。
+                capacity = threading.BoundedSemaphore(2 * self.workers + width)
+                self._queues[key] = executor, capacity
+            return self._queues[key]
+
     def submit_field(self, owner: ScrapeSession, request: Callable[[ScrapeSession], R],
-                     *, source: bool = False) -> Future[R]:
+                     *, source: bool = False, provider: str = "") -> Future[R]:
         """并发读取独立字段。复用线程私有连接，与主请求共享本首歌的限流记录。"""
+        provider = provider or getattr(self._local, "provider", "")
+        if provider not in PROVIDERS:
+            provider = ""
+        # 入队时绑定本首的记录。主任务异常退出后，工作线程可能已经开始下一首。
+        limited, failed = owner.limited_hosts, owner.failed_hosts
+
         def run() -> R:
+            if self.stopped():
+                raise CancelledError
+            self._local.provider = provider
             session = self._session(auxiliary=True)
-            session.limited_hosts = owner.limited_hosts
-            session.failed_hosts = owner.failed_hosts
+            session.limited_hosts = limited
+            session.failed_hosts = failed
             return request(session)
 
-        return (self._sources if source else self._aux).submit(run)
+        executor, capacity = self._queue(source, provider)
+        while not capacity.acquire(timeout=.1):
+            if self.stopped():
+                raise CancelledError
+        try:
+            if self.stopped():
+                raise CancelledError
+            job = executor.submit(run)
+        except BaseException:
+            capacity.release()
+            raise
+        job.add_done_callback(lambda _: capacity.release())
+        return job
 
     def _run(self, fn: Callable[[T, ScrapeSession], R], item: T, group: bool = False) -> R:
         session = self._session(auxiliary=group)
-        if self.stop.is_set():
+        if self.stopped():
             raise CancelledError
         session.limited_hosts = set()
         session.failed_hosts = set()
@@ -277,10 +364,12 @@ class ScrapePool:
 
     def scheduled(self, items: Sequence[T], dispatch: Callable[[T], Future[R]]) -> Iterator[tuple[T, Future[R]]]:
         # 纯本地结果不用线程切换。慢检索尚未完成时让后面的独立任务先跑，写盘仍按序。
-        window = min(96, 4 * self.song_workers) if self.song_workers > 1 else 1
+        # 检索可前推至多 8 轮，长尾任务不会让其余线程在首轮后闲置。
+        # 大批曲库也只保留有界的待交付结果。音频副本仍单独受下方 slots 限制。
+        window = min(256, 8 * self.song_workers) if self.song_workers > 1 else 1
         pending = deque()
         for idx, item in enumerate(items):
-            while len(pending) < window and idx + len(pending) < len(items) and not self.stop.is_set():
+            while len(pending) < window and idx + len(pending) < len(items) and not self.stopped():
                 try:
                     pending.append(dispatch(items[idx + len(pending)]))
                 except Exception as exc:
@@ -304,7 +393,7 @@ class ScrapePool:
 
         def run(index: int, item: T, lookup: Future[R]) -> R:
             result = lookup.result()
-            if self.stop.is_set():
+            if self.stopped():
                 raise CancelledError
             return prepare(index, item, result)
 
@@ -312,7 +401,7 @@ class ScrapePool:
         with ThreadPoolExecutor(max_workers=slots, thread_name_prefix="archive") as executor:
             try:
                 for index, (item, lookup) in enumerate(jobs):
-                    if self.stop.is_set():
+                    if self.stopped():
                         return
                     direct = (skip is not None and lookup.done() and not lookup.cancelled()
                               and lookup.exception() is None and skip(lookup.result()))
@@ -321,6 +410,11 @@ class ScrapePool:
                         yield pending.popleft()
                 while pending:
                     yield pending.popleft()
+            except BaseException:
+                # 提前关闭迭代器时，预处理线程可能正在等一首处于长时间冷却的检索。
+                # 先打断退避，再退出预处理线程池，否则外层 close 无法执行。
+                self._closing.set()
+                raise
             finally:
                 for _, job in pending:
                     job.cancel()
@@ -354,12 +448,16 @@ class ScrapePool:
         return data
 
     def close(self) -> None:
+        self._closing.set()
         if self._owns_stop:
             self.stop.set()
         self._executor.shutdown(wait=True, cancel_futures=True)
         self._groups.shutdown(wait=True, cancel_futures=True)
-        self._sources.shutdown(wait=True, cancel_futures=True)
-        self._aux.shutdown(wait=True, cancel_futures=True)
+        with self.lock:
+            queues = list(self._queues.values())
+            self._queues.clear()
+        for executor, _ in queues:
+            executor.shutdown(wait=True, cancel_futures=True)
         for session in self._sessions + self._aux_sessions:
             self.requests_made += session.requests_made
             self.request_seconds += session.request_seconds
@@ -368,3 +466,4 @@ class ScrapePool:
         self._aux_sessions.clear()
         self._covers.clear()
         self._json.clear()
+        self._albums.clear()
