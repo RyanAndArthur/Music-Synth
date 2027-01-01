@@ -39,7 +39,9 @@ LRCLIB = [{"id": 2, "trackName": "Demo", "artistName": "Test", "duration": 120, 
 class SourceTests(unittest.TestCase):
     def test_default_order_and_scenarios(self):
         sources = normalize_sources()
-        names = [s["name"] for s in sources]
+        names = [s["name"] for s in sources if s["enabled"]]
+        self.assertEqual(names, ["网易云音乐", "酷狗音乐", "iTunes", "LRCLIB"])
+        self.assertEqual([s["kind"] for s in sources if not s["enabled"]], ["dz", "mb", "qq"])
         self.assertEqual(preview_route(sources, "all"), names[:2])
         self.assertEqual(preview_route(sources, "genre"), names[:3])
         self.assertEqual(preview_route(sources, "empty"), names)
@@ -288,11 +290,11 @@ class SourceEditorTests(unittest.TestCase):
         editor._when.set("缺少歌词时")
         editor._finish()
         self.assertFalse(editor.editing)
-        self.assertEqual(len(editor.get_sources()), 5)
+        self.assertEqual(len(editor.get_sources()), len(DEFAULT_SOURCES) + 1)
         editor._preview("缺少歌词")
         self.assertIn("歌词备用接口", editor._route.cget("text"))
-        editor._edit(4)
+        editor._edit(len(DEFAULT_SOURCES))
         editor._remove()
-        self.assertEqual(len(editor.get_sources()), 4)
+        self.assertEqual(len(editor.get_sources()), len(DEFAULT_SOURCES))
         editor.set_sources(DEFAULT_SOURCES)
         self.assertEqual(editor.get_sources(), DEFAULT_SOURCES)

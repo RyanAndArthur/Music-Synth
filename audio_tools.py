@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -20,6 +21,21 @@ if TYPE_CHECKING:
 
 BITRATES = (128, 192, 256, 320)
 DEFAULT_BITRATE = 320
+MAX_AUDIO_WORKERS = 16
+
+
+def audio_worker_count(total: int, requested: int = 0, *, copying: bool = False) -> int:
+    """按剩余工作量限制预处理路数。0 表示自动，手动设置独立于联网并发。"""
+    if type(requested) is not int or not 0 <= requested <= MAX_AUDIO_WORKERS:
+        raise ValueError(f"音频并发数必须是 0 到 {MAX_AUDIO_WORKERS} 之间的整数")
+    if requested:
+        return min(total, requested)
+    # 给桌面、检索和按序写库留余量。复制主要受磁盘约束，限制同时写入的临时文件数。
+    cores = os.cpu_count() or 2
+    target = min(6, cores // 2) if copying else cores * 3 // 4
+    if cores <= 4:
+        target = cores // 2
+    return min(total, MAX_AUDIO_WORKERS, max(1, target))
 
 
 class AudioError(RuntimeError):
@@ -64,9 +80,12 @@ def _run(name: str, *args: str, timeout: int = 60) -> str:
     tool = tool_path(name)
     if not tool:
         raise AudioError(f"找不到 {name}，请检查 FFmpeg 工具")
+    # 按歌曲并行时，避免每个 FFmpeg 再为整台机器分配解码和滤镜线程。
+    limits = ["-filter_threads", "1", "-threads:a", "1"] if name == "ffmpeg" else []
     try:
         result = subprocess.run(
-            [str(tool), "-hide_banner", "-v", "error", *args],
+            [str(tool), "-hide_banner", "-v", "error", *limits, *args],
+            env={k: v for k, v in os.environ.items() if not k.upper().startswith("MUSIC_SYNTH_QQ_")},
             stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=timeout,
         )
@@ -162,7 +181,7 @@ def transcode(src: Path, dest: Path, info: AudioInfo, target: int, track: CueTra
                ["-c:a", "flac", "-f", "flac"])
     _run(
         "ffmpeg", "-nostdin", "-n", "-xerror", "-protocol_whitelist", "file", "-i", str(src.resolve()),
-        "-map", "0:a:0", *cover, *options, *encoder, str(dest.resolve()),
+        "-map", "0:a:0", *cover, *options, *encoder, "-threads:a", "1", str(dest.resolve()),
         timeout=max(120, int(info.duration)),
     )
 
@@ -179,7 +198,8 @@ def _recover_flac(source: Path, dest: Path, info: AudioInfo) -> AudioInfo:
     # 从头解码整张原盘，不做裁切、重采样或声道转换。退出码和时长不足以判断是否缺帧。
     cover = [] if info.cover_index is None else ["-map", f"0:{info.cover_index}", "-c:v", "copy"]
     _run("ffmpeg", "-nostdin", "-n", "-protocol_whitelist", "file", "-i", str(source.resolve()),
-         "-map", "0:a:0", *cover, "-map_metadata", "0", "-c:a", "flac", "-f", "flac", str(dest.resolve()),
+         "-map", "0:a:0", *cover, "-map_metadata", "0", "-c:a", "flac", "-threads:a", "1",
+         "-f", "flac", str(dest.resolve()),
          timeout=max(120, int(info.duration)))
     rebuilt = FLAC(dest).info
     if rebuilt.total_samples != original.total_samples:
@@ -207,7 +227,7 @@ def verify_mp3(path: Path, source: AudioInfo, target: int) -> None:
 
 def verify_decode(path: Path, source: AudioInfo) -> None:
     _run("ffmpeg", "-nostdin", "-xerror", "-protocol_whitelist", "file", "-i", str(path.resolve()),
-         "-map", "0:a:0", "-f", "null", "-", timeout=max(120, int(source.duration)))
+         "-map", "0:a:0", "-threads:a", "1", "-f", "null", "-", timeout=max(120, int(source.duration)))
 
 
 @dataclass(frozen=True)

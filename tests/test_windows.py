@@ -96,6 +96,9 @@ class DesktopTests(unittest.TestCase):
             patch("gui_app.get_app_dir", return_value=Path(tmp)),
             patch("app_config.get_app_dir", return_value=Path(tmp)),
             patch("gui_app.messagebox.showerror", side_effect=AssertionError),
+            patch("qq_credentials.using_environment", return_value=False),
+            patch("qq_credentials.load_credentials", return_value=None),
+            patch("qq_credentials.store_credentials", side_effect=AssertionError),
         ):
             app = gui_app.MusicLibraryApp()
             try:
@@ -120,6 +123,7 @@ class DesktopTests(unittest.TestCase):
                     self.assertEqual(prefs.group, group)
                     self.assertEqual(app.winfo_geometry().split("+")[0], size)
                     self.assertEqual(button.cget("fg_color"), ui.SELECTED)
+                self._check_qq_settings(app, size)
                 app._show_page("organize")
                 quick = app.quick_checks
                 quick["save_to_source_dir"].toggle()
@@ -150,6 +154,15 @@ class DesktopTests(unittest.TestCase):
                 prefs.v["bitrate_kbps"].set("192 kbps")
                 from app_config import DEFAULT_SCRAPE_WORKERS
                 self.assertEqual(prefs.v["scrape_workers"].get(), str(DEFAULT_SCRAPE_WORKERS))
+                prefs.v["audio_workers"].set("8")
+                prefs.v["parallel_sources"].set(False)
+                with patch("app_config.os.cpu_count", return_value=16):
+                    prefs.recommend.invoke()
+                self.assertEqual(prefs.v["scrape_workers"].get(), "32")
+                self.assertTrue(prefs.v["parallel_sources"].get())
+                self.assertEqual(prefs.v["audio_workers"].get(), "自动")
+                prefs.v["audio_workers"].set("12")
+                prefs.v["parallel_sources"].set(False)
                 prefs.v["scrape_workers"].set("4")
                 saved, _ = gui_app.load_or_init_config(app.cfg_path)
                 self.assertFalse(saved["naming"]["artist_folder"])
@@ -160,6 +173,8 @@ class DesktopTests(unittest.TestCase):
                 self.assertTrue(saved["naming"]["artist_folder"])
                 self.assertEqual(saved["organize"]["bitrate_kbps"], 192)
                 self.assertEqual(saved["organize"]["scrape_workers"], 4)
+                self.assertEqual(saved["organize"]["audio_workers"], 12)
+                self.assertFalse(saved["organize"]["parallel_sources"])
                 self.assertTrue(saved["organize"]["compress_audio"])
                 self.assertFalse(saved["organize"]["split_cue"])
                 self.assertFalse(saved["organize"]["move_source"])
@@ -219,6 +234,72 @@ class DesktopTests(unittest.TestCase):
                 for timer in app.tk.call("after", "info"):
                     app.tk.call("after", "cancel", timer)
                 app.destroy()
+
+    def _check_qq_settings(self, app, size):
+        prefs = app.preferences
+        app._open_settings("scrape", "sources")
+        prefs.sources.qq_link.invoke()
+        app.update()
+        self.assertEqual(prefs.opened["scrape"], "qq")
+        self.assertEqual(app.winfo_geometry().split("+")[0], size)
+        self.assertTrue(prefs._qq_entries[1].cget("show"))
+        self.assertFalse(prefs.qq_switch.get())
+        vault = [None]
+        with (patch("qq_credentials.load_credentials", side_effect=lambda: vault[0]),
+              patch("qq_credentials.store_credentials", side_effect=lambda value: vault.__setitem__(0, value)),
+              patch("preferences.messagebox.showerror") as error):
+            prefs.qq_switch.toggle()
+            self.assertFalse(prefs.save())
+            self.assertIsNone(vault[0])
+            prefs.qq_app_id.set("20000001")
+            prefs.qq_app_key.set("synthetic-test-value")
+            self.assertFalse(prefs.save())
+            prefs.qq_client_ip.set("1.2.3.4")
+            self.assertTrue(prefs.save())
+            first = vault[0]
+            self.assertEqual(first.app_key, "synthetic-test-value")
+            self.assertEqual(prefs.qq_app_key.get(), "")
+            for private in (first.app_key, first.app_id, first.device_id, first.client_ip):
+                self.assertNotIn(private, app.cfg_path.read_text(encoding="utf-8"))
+                self.assertNotIn(private, repr(prefs.to_config()))
+            prefs.qq_client_ip.set("1.2.3.5")
+            self.assertTrue(prefs.save())
+            self.assertEqual(vault[0].device_id, first.device_id)
+            self.assertEqual(vault[0].app_key, first.app_key)
+            self.assertEqual(vault[0].client_ip, "1.2.3.5")
+            prefs.qq_app_id.set("20000002")
+            self.assertFalse(prefs.save())
+            self.assertEqual(vault[0].app_id, first.app_id)
+            prefs.revert()
+            prefs.qq_app_key.set("synthetic-new-value")
+            app._commit_quick(app.cfg, ["recursive_scan"])
+            self.assertEqual(prefs.qq_app_key.get(), "synthetic-new-value")
+            self.assertEqual(vault[0].app_key, first.app_key)
+            with patch("gui_app.os.replace", side_effect=PermissionError("read only")):
+                self.assertFalse(prefs.save())
+            self.assertEqual(vault[0].app_key, first.app_key)
+            self.assertNotIn("synthetic", repr(error.call_args_list))
+            self.assertTrue(prefs.save())
+            self.assertEqual(vault[0].app_key, "synthetic-new-value")
+            prefs.qq_clear.invoke()
+            self.assertFalse(prefs.qq_switch.get())
+            self.assertIsNotNone(vault[0])
+            prefs.revert()
+            self.assertTrue(prefs.qq_switch.get())
+            self.assertEqual(prefs.qq_app_key.get(), "")
+            prefs.qq_clear.invoke()
+            self.assertTrue(prefs.save())
+            self.assertIsNone(vault[0])
+            self.assertFalse(prefs.qq_switch.get())
+        editor = prefs.sources
+        editor._edit()
+        self.assertNotIn("QQ音乐", editor._kind.cget("values"))
+        editor._cancel()
+        editor._edit(next(i for i, s in enumerate(editor.get_sources()) if s["kind"] == "qq"))
+        self.assertEqual(editor._url.cget("state"), "disabled")
+        editor._finish()
+        self.assertFalse(editor.editing)
+        prefs.revert()
 
     def _check_queue(self, app):
         app._set_running_state(True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 import re
 import tkinter as tk
 from pathlib import Path
@@ -12,13 +13,14 @@ from typing import Callable
 
 import customtkinter as ctk
 
+import qq_credentials as qq
 import ui_theme as ui
-from app_config import DEFAULT_CONFIG, DEFAULT_SCRAPE_WORKERS, MAX_SCRAPE_WORKERS, resolve_app_path
+from app_config import DEFAULT_CONFIG, DEFAULT_SCRAPE_WORKERS, MAX_SCRAPE_WORKERS, recommended_workers, resolve_app_path
 from archive_rules import MODES, archive_mode, archive_path
 from audio_tags import AUDIO_EXTS
-from audio_tools import BITRATES, DEFAULT_BITRATE, tools_ready
+from audio_tools import BITRATES, DEFAULT_BITRATE, MAX_AUDIO_WORKERS, audio_worker_count, tools_ready
 from organize_music import SongMetadata, format_unified_name
-from scrape_sources import normalize_sources
+from scrape_sources import PROVIDERS, normalize_sources
 from source_editor import SourceEditor
 
 GROUPS = {"archive": "整理与归档", "scrape": "刮削与匹配", "audio": "音频处理"}
@@ -129,8 +131,10 @@ class Preferences(ctk.CTkFrame):
         self._build_naming(self._section("archive", "naming", "归档与命名"))
         self._build_files(self._section("archive", "files", "文件与冲突"))
         panel = self._section("scrape", "sources", "刮削数据源")
-        self.sources = SourceEditor(panel, config["organize"].get("scrape_sources"), self.changed)
+        self.sources = SourceEditor(panel, config["organize"].get("scrape_sources"), self.changed,
+                                    on_qq=lambda: self.show("scrape", "qq"))
         self.sources.pack(fill="x")
+        self._build_qq(self._section("scrape", "qq", "QQ 音乐凭据"))
         self._build_matching(self._section("scrape", "matching", "匹配与校验"))
         audio = ctk.CTkFrame(self.scroll, fg_color="transparent")
         self._cards["audio"] = {"audio": audio}
@@ -529,7 +533,153 @@ class Preferences(ctk.CTkFrame):
                 anchor="w", padx=27
             )
 
+    def _build_qq(self, parent):
+        # 凭据草稿单独管理，不能混进 self.v、设置快照、预演或批次记录。
+        row = self._line(parent, "启用 QQ 音乐", "建议在「刮削数据源」中将 QQ 音乐移到 iTunes 前，已获取曲风时可减少补查。")
+        self.qq_switch = ctk.CTkSwitch(row, text="", width=42, command=self._toggle_qq)
+        self.qq_switch.pack(side="right")
+        self._rule(parent)
+        self.qq_app_id = tk.StringVar(self)
+        self.qq_app_key = tk.StringVar(self)
+        self.qq_client_ip = tk.StringVar(self)
+        self._qq_entries = []
+        for label, hint, var in (
+            ("AppID", "开发者平台分配的数字应用标识。", self.qq_app_id),
+            ("AppKey", "保存后隐藏。保持同一 AppID 时留空可继续使用原密钥。", self.qq_app_key),
+            ("客户端公网 IPv4", "启用时必填。使用本机实际出口地址，变更后请更新。", self.qq_client_ip),
+        ):
+            line = self._line(parent, label, hint, label_width=360)
+            entry = ctk.CTkEntry(line, textvariable=var, height=33, width=290,
+                                 show="●" if var is self.qq_app_key else "", exportselection=False)
+            entry.pack(side="right")
+            self._qq_entries.append(entry)
+            var.trace_add("write", self._qq_edited)
+        self._rule(parent)
+        bar = ctk.CTkFrame(parent, fg_color="transparent")
+        bar.pack(fill="x", pady=(4, 0))
+        self.qq_clear = ctk.CTkButton(bar, text="清除本机凭据", width=114, height=32,
+                                       command=self._clear_qq, **ui.DANGER)
+        self.qq_clear.pack(side="right")
+        self.qq_note = ctk.CTkLabel(bar, text="", anchor="w", font=_font(12), wraplength=500, justify="left")
+        self.qq_note.pack(side="left")
+
+    def _load_qq(self):
+        self._qq_error = ""
+        try:
+            stored = qq.load_credentials()
+        except (OSError, ValueError) as exc:
+            # 凭据库不可用时，仍可打开偏好并使用其他来源。
+            self._qq_error = str(exc)
+            stored = None
+        self._qq_clear_pending = False
+        self._qq_original = (stored.app_id, stored.client_ip) if stored else ("", "")
+        self.qq_app_id.set(self._qq_original[0])
+        self.qq_client_ip.set(self._qq_original[1])
+        self.qq_app_key.set("")
+        for entry in self._qq_entries:
+            entry.configure(state="disabled" if qq.using_environment() else "normal")
+
+    def _qq_edited(self, *_):
+        if not self.loading:
+            self._qq_clear_pending = False
+            self._flag(True)
+            self._summarize()
+
+    def _qq_summary(self):
+        enabled = any(s["kind"] == "qq" and s["enabled"] for s in self.sources.get_sources())
+        if bool(self.qq_switch.get()) != enabled:
+            self.qq_switch.select() if enabled else self.qq_switch.deselect()
+        saved = bool(self._qq_original[0])
+        editable = not qq.using_environment() and not self._qq_clear_pending
+        self.qq_clear.configure(state="normal" if saved and editable else "disabled")
+        changed = ((self.qq_app_id.get(), self.qq_client_ip.get()) != self._qq_original
+                   or bool(self.qq_app_key.get()))
+        state = "已保存密钥" if saved else "未配置"
+        note = "仅保存到当前用户的 Windows 凭据管理器。密钥不会写入配置文件。"
+        if self._qq_error:
+            state, note = "读取失败", self._qq_error
+        elif qq.using_environment():
+            state, note = "环境变量", "当前由环境变量提供凭据，请在环境中修改。"
+        elif self._qq_clear_pending:
+            state, note = "等待清除", "保存设置后移除本机凭据，撤销更改可取消。"
+        elif changed:
+            state = "等待保存"
+        self.qq_note.configure(text=note, text_color=ui.RED if self._qq_error else ui.MUTED)
+        return ("已启用" if enabled else "未启用") + " · " + state
+
+    def _toggle_qq(self):
+        try:
+            if self.sources.editing:
+                raise ValueError("请先完成或取消数据源编辑。")
+            sources = self.sources.get_sources()
+            item = next((s for s in sources if s["kind"] == "qq"), None)
+            if item is None:
+                item = copy.deepcopy(PROVIDERS["qq"])
+                sources.append(item)
+            item["enabled"] = bool(self.qq_switch.get())
+            self.sources.set_sources(sources)
+        except ValueError as exc:
+            self._summarize()
+            messagebox.showerror("无法更改 QQ 音乐设置", str(exc), parent=self)
+            return
+        self.changed()
+
+    def _clear_qq(self):
+        if self.qq_switch.get():
+            self.qq_switch.toggle()
+            if self.qq_switch.get():
+                return
+        self.qq_app_id.set("")
+        self.qq_app_key.set("")
+        self.qq_client_ip.set("")
+        self._qq_clear_pending = True
+        self._summarize()
+
+    def _save_with_qq(self, cfg):
+        enabled = any(s["kind"] == "qq" and s["enabled"] for s in cfg["organize"]["scrape_sources"])
+        app_id, ip = self.qq_app_id.get().strip(), self.qq_client_ip.get().strip()
+        key = self.qq_app_key.get()
+        changed = self._qq_clear_pending or bool(key) or (app_id, ip) != self._qq_original
+        if not changed and not enabled:
+            self._save(cfg)
+            return
+        old = qq.load_credentials()
+        new = old
+        if self._qq_clear_pending:
+            new = None
+        elif changed:
+            if old and not key and old.app_id == app_id:
+                key = old.app_key
+            if old:
+                new = qq.QQCredentials(app_id, key, old.device_id, ip)
+            else:
+                new = qq.QQCredentials(app_id, key, client_ip=ip)
+        if enabled and (not new or not new.client_ip):
+            self.go_to("scrape", "qq")
+            raise ValueError("启用 QQ 音乐前，请填写 AppID、AppKey 和客户端公网 IPv4。")
+        if old == new:
+            self._save(cfg)
+            return
+        qq.store_credentials(new)
+        try:
+            self._save(cfg)
+        except Exception:
+            # YAML 提交失败时恢复同一条凭据，包括之前尚未配置的情况。
+            try:
+                qq.store_credentials(old)
+            except (ValueError, OSError):
+                raise OSError("配置保存失败且凭据恢复失败，请检查 Windows 凭据管理器。") from None
+            raise
+
     def _build_matching(self, parent):
+        suggestion = self._line(
+            parent, f"本机建议 · {os.cpu_count() or 2} 个逻辑核心",
+            f"联网 {recommended_workers()} 路，多源并行。音频自动分配，转码最多 {audio_worker_count(100)} 路。"
+        )
+        self.recommend = ctk.CTkButton(suggestion, text="采用建议", width=92, height=30,
+                                        command=self._recommend, fg_color=ui.SELECTED, text_color=ui.GOLD)
+        self.recommend.pack(side="right")
+        self._rule(parent)
         columns = ctk.CTkFrame(parent, fg_color="transparent")
         columns.pack(fill="x")
         columns.grid_columnconfigure((0, 1), weight=1, uniform="match")
@@ -538,13 +688,10 @@ class Preferences(ctk.CTkFrame):
             side.grid(row=0, column=i, sticky="new", padx=(0, 12) if not i else (12, 0))
             ctk.CTkLabel(side, text=title, anchor="w", font=_font(14, True)).pack(fill="x", pady=6)
         workers = self._line(left, "同时检索", f"1–{MAX_SCRAPE_WORKERS} 首，设为 1 时逐首检索。", label_width=190)
-        ctk.CTkOptionMenu(
-            workers,
-            variable=self.v["scrape_workers"],
-            width=77,
-            values=[str(x) for x in range(1, MAX_SCRAPE_WORKERS + 1)],
-        ).pack(side="right")
+        ctk.CTkLabel(workers, text="首", width=27).pack(side="right")
+        ctk.CTkEntry(workers, textvariable=self.v["scrape_workers"], width=72, justify="center").pack(side="right")
         self._number(left, "request_delay_sec", "每路间隔", "检索两首歌之间的等待时间。")
+        self._switch(left, "parallel_sources", "多源并行", "同时查询独立来源，按列表顺序处理同分候选。", width=220)
         self._switch(right, "verify_duration", "校验歌曲时长", "减少现场版、剪辑版的错配。", width=210)
         self._number(right, "max_duration_diff_sec", "最大时长差", "过滤超出范围的候选歌曲。")
         self._rule(parent)
@@ -552,6 +699,11 @@ class Preferences(ctk.CTkFrame):
             parent, "write_audio_tags", "写入音频标签", "将歌曲信息、风格、封面及歌词写入支持的音频文件。"
         )
         self._switch(parent, "save_cover_file", "另存封面图片", "在歌曲旁额外保存同名 JPG 或 PNG 文件。")
+
+    def _recommend(self):
+        self.v["scrape_workers"].set(str(recommended_workers()))
+        self.v["parallel_sources"].set(True)
+        self.v["audio_workers"].set("自动")
 
     def _number(self, parent, key, label, hint):
         row = self._line(parent, label, hint, label_width=195)
@@ -569,6 +721,17 @@ class Preferences(ctk.CTkFrame):
             ctk.CTkLabel(body, text=title, anchor="w", font=_font(15, True), text_color=ui.GOLD).pack(fill="x")
             return body
 
+        perf = box("并行处理")
+        row = self._line(
+            perf, "音频并发",
+            f"自动时最多并行转码或分轨 {audio_worker_count(100)} 首，复制并写标签 {audio_worker_count(100, copying=True)} 首。"
+            "原地处理仍按顺序写入。", label_width=450,
+        )
+        self._controls["audio_workers"] = ctk.CTkOptionMenu(
+            row, variable=self.v["audio_workers"], width=118,
+            values=["自动", *(str(n) for n in range(1, MAX_AUDIO_WORKERS + 1))],
+        )
+        self._controls["audio_workers"].pack(side="right")
         cue = box("整轨分轨")
         self._switch(cue, "split_cue", "CUE 自动分轨", "按同目录 CUE 拆分，保留整轨和 CUE 原件。")
         self.cue_note = ctk.CTkLabel(cue, text="", text_color=ui.MUTED, anchor="w", font=_font(12))
@@ -603,11 +766,15 @@ class Preferences(ctk.CTkFrame):
             values["bitrate_kbps"] = f"{bitrate if bitrate in BITRATES else DEFAULT_BITRATE} kbps"
             if values.get("scrape_workers") not in range(1, MAX_SCRAPE_WORKERS + 1):
                 values["scrape_workers"] = DEFAULT_SCRAPE_WORKERS
+            values.setdefault("parallel_sources", True)
+            if values.get("audio_workers") not in range(1, MAX_AUDIO_WORKERS + 1):
+                values["audio_workers"] = "自动"
             if values["conflict_policy"] not in CONFLICTS:
                 values["conflict_policy"] = "skip"
             for key, var in self.v.items():
                 var.set(values[key])
             self.sources.set_sources(cfg["organize"].get("scrape_sources"))
+            self._load_qq()
             self._sim_added = self._sim_promoted = False
             self._constraints()
         finally:
@@ -665,7 +832,9 @@ class Preferences(ctk.CTkFrame):
         compress = self._get("compress_audio")
         disabled = set()
         if source:
-            disabled.update(("library", "library_pick", "per_song_folder", "compress_audio"))
+            disabled.update(("library", "library_pick", "per_song_folder", "compress_audio", "audio_workers"))
+        if self._get("scrape_workers").strip() == "1":
+            disabled.add("parallel_sources")
         if source or compress:
             disabled.add("move_unmatched")
         if source or compress or not self._get("move_unmatched"):
@@ -771,8 +940,10 @@ class Preferences(ctk.CTkFrame):
             + " · "
             + CONFLICTS[get("conflict_policy")][0],
             "sources": "已启用 " + str(sum(s["enabled"] for s in self.sources.get_sources())) + " 个来源",
-            "matching": get("scrape_workers")
+            "qq": self._qq_summary(),
+            "matching": get("scrape_workers")[:3]
             + " 首并发 · "
+            + ("多源并行 · " if get("parallel_sources") and get("scrape_workers").strip() != "1" else "")
             + (
                 "时长误差 ≤ " + get("max_duration_diff_sec")[:6] + " 秒"
                 if get("verify_duration")
@@ -898,10 +1069,17 @@ class Preferences(ctk.CTkFrame):
             except ValueError:
                 raise ValueError(f"{label}必须为大于等于 {minimum} 的数字。") from None
             org[key] = value
+        workers = get("scrape_workers").strip()
+        if not workers.isdecimal() or len(workers) > 2 or not 1 <= int(workers) <= MAX_SCRAPE_WORKERS:
+            raise ValueError(f"同时检索的歌曲数应在 1 到 {MAX_SCRAPE_WORKERS} 之间。")
+        audio = get("audio_workers")
+        if audio != "自动" and (not audio.isdecimal() or len(audio) > 2 or not 1 <= int(audio) <= MAX_AUDIO_WORKERS):
+            raise ValueError(f"音频并发应为自动或 1 到 {MAX_AUDIO_WORKERS}。")
         org.update(
             scrape_sources=normalize_sources(self.sources.get_sources()),
             supported_extensions=clean_extensions(get("supported_extensions")),
-            scrape_workers=int(get("scrape_workers")),
+            scrape_workers=int(workers),
+            audio_workers=0 if audio == "自动" else int(audio),
             conflict_policy=get("conflict_policy"),
             bitrate_kbps=int(get("bitrate_kbps").split()[0]),
         )
@@ -910,7 +1088,7 @@ class Preferences(ctk.CTkFrame):
     def save(self):
         try:
             cfg = self.to_config()
-            self._save(cfg)
+            self._save_with_qq(cfg)
         except (ValueError, OSError) as exc:
             messagebox.showerror("设置未保存", str(exc), parent=self)
             return False

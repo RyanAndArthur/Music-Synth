@@ -34,6 +34,7 @@ def archive_mode(naming: dict[str, Any]) -> str:
     return mode
 
 
+@lru_cache(maxsize=8192)
 def sanitize_filename(name: str) -> str:
     """Windows 安全文件名，多位歌手斜杠替换为顿号。"""
     s = name.replace("/", "、").replace("\\", "、")

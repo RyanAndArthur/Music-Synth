@@ -32,6 +32,9 @@ def _icon(kind: str) -> ctk.CTkImage:
             "kg": (("#E2EFFE", "#196CCA"), ("#212C3C", "#69B2FF")),
             "it": (("#F2E6FB", "#8545BD"), ("#32283C", "#C792FF")),
             "lr": (("#DEF5EE", "#087B68"), ("#1D3431", "#5FD6B1")),
+            "dz": (("#F3E4FF", "#853CE0"), ("#352348", "#BA86FF")),
+            "mb": (("#FFF0D9", "#94500D"), ("#382E22", "#F7BE76")),
+            "qq": (("#DBF7E9", "#137456"), ("#15362E", "#62D6A6")),
         }
         bg, ink = colors[kind][dark]
         image = Image.new("RGBA", (128, 128))
@@ -50,6 +53,17 @@ def _icon(kind: str) -> ctk.CTkImage:
             pen.line((50, 60, 92, 49), fill=ink, width=6)
             for x, y in ((38, 89), (80, 78)):
                 pen.ellipse((x - 14, y - 10, x + 14, y + 10), outline=ink, width=6)
+        elif kind == "qq":
+            pen.arc((24, 24, 104, 104), 76, 365, fill=ink, width=7)
+            pen.line([(67, 76), (67, 42), (86, 51)], fill=ink, width=7)
+            pen.ellipse((46, 67, 69, 85), fill=ink)
+        elif kind == "dz":
+            for x, h in zip(range(32, 101, 16), (28, 36, 24, 36, 28)):
+                pen.rounded_rectangle((x - 5, 57 - h, x + 5, 61 + h - abs(64 - x) // 2), radius=5, fill=ink)
+        elif kind == "mb":
+            pen.regular_polygon((64, 64, 42), n_sides=6, outline=ink, width=6)
+            for x, h in ((47, 9), (64, 21), (81, 14)):
+                pen.line((x, 64 - h, x, 64 + h), fill=ink, width=6)
         else:
             for y, end in ((36, 98), (54, 80), (72, 62), (90, 55)):
                 pen.line((30, y, end, y), fill=ink, width=6)
@@ -69,9 +83,11 @@ def _line(parent) -> None:
 
 
 class SourceEditor(ctk.CTkFrame):
-    def __init__(self, parent, sources: list[ScrapeSource] | None, on_change: Callable[[], None]):
+    def __init__(self, parent, sources: list[ScrapeSource] | None, on_change: Callable[[], None],
+                 on_qq: Callable[[], None] | None = None):
         super().__init__(parent, fg_color="transparent")
         self._on_change = on_change
+        self._on_qq = on_qq
         self._icons = {kind: _icon(kind) for kind in PROVIDERS}
         self._form: ctk.CTkFrame | None = None
         self._scenario = "缺少风格"
@@ -109,6 +125,12 @@ class SourceEditor(ctk.CTkFrame):
             text_color=ui.GOLD,
             command=self._edit,
         ).pack(side="right")
+        if self._on_qq:
+            self.qq_link = ctk.CTkButton(
+                bar, text="QQ 音乐凭据  ›", width=116, height=30,
+                command=self._on_qq, text_color=ui.GOLD, fg_color="transparent",
+            )
+            self.qq_link.pack(side="right", padx=8)
         _line(self._list)
         self._table = ctk.CTkFrame(self._list, fg_color="transparent")
         self._table.pack(fill="x")
@@ -265,7 +287,7 @@ class SourceEditor(ctk.CTkFrame):
             text=(
                 "当前没有启用提供" + "或".join(missing) + "的来源。"
                 if missing
-                else "按顺序查询，综合匹配度和同步歌词选择结果。其他来源可以补齐缺失信息。"
+                else "同分时优先采用靠前的来源。Deezer 和 MusicBrainz 可补充歌曲信息与封面，建议仅在未匹配时查询。"
             ),
             text_color=ui.GOLD if missing else ui.MUTED,
         )
@@ -340,7 +362,7 @@ class SourceEditor(ctk.CTkFrame):
         self._kind = ctk.CTkOptionMenu(
             inputs,
             height=32,
-            values=list(TYPES),
+            values=[label for label, kind in TYPES.items() if kind != "qq" or source["kind"] == "qq"],
             command=self._change_kind,
             state="disabled" if builtin else "normal",
         )
@@ -351,6 +373,8 @@ class SourceEditor(ctk.CTkFrame):
         if index is not None:
             self._name.insert(0, source["name"])
             self._url.insert(0, source["url"])
+        if source["kind"] == "qq":
+            self._url.configure(state="disabled")
         ctk.CTkLabel(
             form,
             anchor="w",
@@ -358,7 +382,9 @@ class SourceEditor(ctk.CTkFrame):
             font=(ui.FONT, 12),
             text_color=ui.MUTED,
             wraplength=590,
-            text="只填写与所选接口兼容的搜索地址，不含参数或密钥。详情、歌词等独立接口沿用原平台。",
+            text=("仅使用 QQ 音乐官方地址。请在「QQ 音乐凭据」中配置 AppID 和 AppKey。"
+                  if source["kind"] == "qq" else
+                  "只填写与所选接口兼容的搜索地址，不含参数或密钥。详情、歌词等独立接口沿用原平台。"),
         ).pack(fill="x", pady=(3, 8))
         _line(form)
         timing = ctk.CTkFrame(form, fg_color="transparent")
