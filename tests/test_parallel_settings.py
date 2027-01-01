@@ -95,6 +95,17 @@ class ParallelSettingsTests(unittest.TestCase):
             self.assertEqual((meta.source, meta.artist, meta.synced_lyrics, meta.cover_url),
                              ("first", "Band", "text", cover))
 
+    def test_cover_trigger_preserves_other_selected_fields_from_same_recording(self):
+        sources = [PROVIDERS["ne"], dict(PROVIDERS["kg"], when="cover")]
+        primary = music.SongMetadata("Song", "Band", source="first", match_score=.96)
+        extra = music.SongMetadata("Song", "Band", source="extra", match_score=1,
+                                   cover_url="url", plain_lyrics="text", language="EN")
+        with (patch.object(music, "search_netease", return_value=(primary, True)),
+              patch.object(music, "search_kugou", return_value=(extra, True))):
+            meta, *_ = music.query_song_multi_source("Song", Mock(), sources=sources)
+        self.assertEqual((meta.source, meta.cover_url, meta.plain_lyrics, meta.language),
+                         ("first", "url", "text", "EN"))
+
     def test_independent_quotas_and_json_quota_errors(self):
         with closing(ScrapePool(32, 0, None)) as pool:
             for host, gap in (("musicbrainz.org", 1.05), ("api.deezer.com", .25)):

@@ -1073,11 +1073,15 @@ def query_song_multi_source(
             if source["when"] == "cover" and (cands or best_meta):
                 # 补图不能替换当前曲目，也不能借用同名异曲的图片。
                 matched = max(cands, key=lambda c: c.match_score, default=best_meta)
-                if (matched and not matched.cover_url and candidate.cover_url
-                        and candidate.match_score >= 0.72 and _same_lyrics_target(candidate, matched)):
+                if not matched or not _same_lyrics_target(candidate, matched):
+                    continue
+                if not matched.cover_url and candidate.cover_url and candidate.match_score >= 0.72:
                     matched.cover_url = candidate.cover_url
                     available.add("cover")
-                continue
+                if not cands or not (set(source["fields"]) - {"cover"}):
+                    continue
+                # 酷狗等来源同时提供歌词和语言，继续合并已勾选的字段，保留原有主候选。
+                candidate.match_score = min(candidate.match_score, matched.match_score)
             if source["when"] == "lyrics":
                 # 改用较短关键词重试时，仍需核对上一次匹配的歌曲。
                 matched = max(cands, key=lambda c: c.match_score, default=best_meta)
